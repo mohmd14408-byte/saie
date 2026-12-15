@@ -5,7 +5,7 @@ import { openDatabaseSync } from 'expo-sqlite';
 import * as schema from './schema';
 import { applications } from './schema';
 
-const sqlite = openDatabaseSync('masar.db');
+const sqlite = openDatabaseSync('sai.db');
 
 export const db = drizzle(sqlite, { schema });
 

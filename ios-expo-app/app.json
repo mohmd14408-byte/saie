@@ -1,16 +1,17 @@
 {
   "expo": {
-    "name": "مسار",
-    "slug": "masar-ios",
+    "name": "Sai",
+    "slug": "sai-ios",
     "version": "1.0.0",
-    "scheme": "masar",
+    "scheme": "sai",
     "orientation": "portrait",
     "userInterfaceStyle": "light",
     "newArchEnabled": true,
     "ios": {
       "supportsTablet": false,
-      "bundleIdentifier": "com.masar.personal.ios",
+      "bundleIdentifier": "com.sai.personal.ios",
       "infoPlist": {
+        "CFBundleDisplayName": "سعي",
         "CFBundleDevelopmentRegion": "ar",
         "CFBundleLocalizations": ["ar"],
         "ITSAppUsesNonExemptEncryption": false
@@ -32,12 +33,7 @@
           "backgroundColor": "#0f172a"
         }
       ],
-      [
-        "expo-notifications",
-        {
-          "sounds": []
-        }
-      ]
+      "expo-notifications"
     ],
     "experiments": {
       "typedRoutes": true

@@ -141,7 +141,7 @@ async function startServer() {
       );
       res.json({
         step: 1,
-        projectName: 'masar-ios',
+        projectName: 'sai-ios',
         files,
       });
     } catch {
@@ -154,13 +154,13 @@ async function startServer() {
       const files = await collectExpoProjectFiles(EXPO_PROJECT_DIR);
       const zip = new JSZip();
       for (const file of files) {
-        zip.file(`masar-ios/${file.path}`, file.content);
+        zip.file(`sai-ios/${file.path}`, file.content);
       }
       const buffer = await zip.generateAsync({ type: 'nodebuffer' });
       res.setHeader('Content-Type', 'application/zip');
       res.setHeader(
         'Content-Disposition',
-        'attachment; filename="masar-ios-expo-step1.zip"'
+        'attachment; filename="sai-ios-expo-step1.zip"'
       );
       res.send(buffer);
     } catch {

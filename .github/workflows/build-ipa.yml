@@ -1,4 +1,4 @@
-name: Build Unsigned iOS IPA
+name: Build Unsigned iOS IPA (Sai)
 
 on:
   workflow_dispatch:
@@ -23,10 +23,15 @@ jobs:
           node-version: 20
 
       - name: Install JavaScript dependencies
-        run: npm ci
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --legacy-peer-deps || npm install --legacy-peer-deps
+          else
+            npm install --legacy-peer-deps
+          fi
 
       - name: Prebuild native iOS project
-        run: npx expo prebuild --platform ios --clean
+        run: npx expo prebuild --platform ios --clean --no-install
 
       - name: Install CocoaPods dependencies
         working-directory: ios-expo-app/ios
@@ -34,8 +39,10 @@ jobs:
 
       - name: Build unsigned Release .app with xcodebuild
         run: |
+          export NODE_BINARY=$(which node)
           WORKSPACE=$(ls -d ios/*.xcworkspace | head -n 1)
-          SCHEME=$(xcodebuild -list -workspace "$WORKSPACE" -json | jq -r '.workspace.schemes[0]')
+          PROJECT=$(ls -d ios/*.xcodeproj | head -n 1)
+          SCHEME=$(xcodebuild -list -project "$PROJECT" -json | jq -r '.project.schemes[0]')
           echo "Building workspace=$WORKSPACE scheme=$SCHEME"
           xcodebuild \
             -workspace "$WORKSPACE" \
@@ -49,21 +56,21 @@ jobs:
             AD_HOC_CODE_SIGNING_ALLOWED=NO \
             build
 
-      - name: Package Payload/*.app into masar.ipa
+      - name: Package Payload/*.app into sai.ipa
         run: |
           APP_PATH=$(find ios/build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
           if [ -z "$APP_PATH" ]; then
             echo "Error: Release .app bundle not found"
             exit 1
           fi
-          rm -rf Payload masar.ipa
+          rm -rf Payload sai.ipa
           mkdir -p Payload
           cp -R "$APP_PATH" Payload/
-          zip -r -y masar.ipa Payload
+          zip -r -y sai.ipa Payload
 
-      - name: Upload masar.ipa artifact
+      - name: Upload sai.ipa artifact
         uses: actions/upload-artifact@v4
         with:
-          name: masar-ipa
-          path: ios-expo-app/masar.ipa
+          name: sai-ipa
+          path: ios-expo-app/sai.ipa
           if-no-files-found: error

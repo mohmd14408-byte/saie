@@ -79,7 +79,7 @@ export function ExpoIosStudioView() {
       { label: 'components/ — المكونات', items: [] },
       { label: 'lib/ — الخدمات والترجمة وSentry', items: [] },
       { label: 'db/ — SQLite و Drizzle', items: [] },
-      { label: '.github/ — بناء masar.ipa', items: [] },
+      { label: '.github/ — بناء sai.ipa', items: [] },
       { label: 'إعدادات المشروع والاختبارات', items: [] },
     ];
 
@@ -116,7 +116,7 @@ export function ExpoIosStudioView() {
               Expo + React Native (TypeScript) · واجهة iOS عربية RTL · الخطوة 1 مكتملة
             </div>
             <h1 className="text-xl sm:text-2xl font-bold text-slate-900 dark:text-white tracking-tight">
-              تطبيق «مسار» الشخصي للآيفون — الهيكل والتنقل وشاشة WebView
+              تطبيق «سعي» الشخصي للآيفون — الهيكل والتنقل وشاشة WebView
             </h1>
             <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
               تم بناء الخطوة الأولى بالكامل داخل المجلد{' '}
@@ -131,11 +131,11 @@ export function ExpoIosStudioView() {
 
           <a
             href="/api/expo-project/download"
-            download="masar-ios-expo-step1.zip"
+            download="sai-ios-expo-step1.zip"
             className="min-h-[48px] inline-flex items-center justify-center gap-2 px-5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold transition-colors whitespace-nowrap shrink-0 self-start lg:self-center"
           >
             <Download className="w-4 h-4" />
-            <span>تحميل مشروع Expo (الخطوة 1) ZIP</span>
+            <span>تحميل مشروع سعي (الخطوة 1) ZIP</span>
           </a>
         </div>
 

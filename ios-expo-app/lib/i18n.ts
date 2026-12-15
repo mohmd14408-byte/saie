@@ -3,7 +3,7 @@ import { initReactI18next } from 'react-i18next';
 import * as Localization from 'expo-localization';
 
 const ar = {
-  appName: 'مسار',
+  appName: 'سعي',
   tabs: {
     home: 'الرئيسية',
     linkedin: 'لنكد إن',
