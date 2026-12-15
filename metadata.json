@@ -1,0 +1,6 @@
+{
+  "name": "مسار — التقديم السريع لشواغر الموارد البشرية",
+  "description": "أداة ذكية لخريجي وأخصائيي الموارد البشرية لرصد الشواغر الجديدة فور طرحها وتجهيز حزم التقديم ورسائل التوظيف المتوافقة مع أنظمة ATS بسرعة فائقة.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

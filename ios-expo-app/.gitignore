@@ -1,0 +1,19 @@
+# Expo & native build folders
+ios/
+android/
+.expo/
+
+# Dependencies
+node_modules/
+
+# Local environment secrets
+.env
+.env.local
+.env.*.local
+
+# Build outputs & OS files
+Payload/
+*.ipa
+*.log
+coverage/
+.DS_Store

@@ -1,0 +1,13 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+ios-expo-app/ios/
+ios-expo-app/android/
+ios-expo-app/.expo/
+Payload/
+*.ipa
