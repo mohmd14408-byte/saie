@@ -8,7 +8,7 @@ on:
 
 jobs:
   build-ios-ipa:
-    runs-on: macos-latest
+    runs-on: macos-15
 
     steps:
       - name: Checkout repository
@@ -17,7 +17,15 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
+
+      - name: Select compatible Xcode version
+        run: |
+          XCODE16=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$XCODE16" ]; then
+            sudo xcode-select -s "$XCODE16"
+          fi
+          xcodebuild -version
 
       - name: Install JavaScript dependencies
         run: |
@@ -36,22 +44,31 @@ jobs:
 
       - name: Build unsigned Release .app with xcodebuild
         run: |
+          set -o pipefail
           export NODE_BINARY=$(which node)
           WORKSPACE=$(ls -d ios/*.xcworkspace | head -n 1)
           PROJECT=$(ls -d ios/*.xcodeproj | head -n 1)
           SCHEME=$(xcodebuild -list -project "$PROJECT" -json | jq -r '.project.schemes[0]')
           echo "Building workspace=$WORKSPACE scheme=$SCHEME"
-          xcodebuild \
+          if ! xcodebuild \
             -workspace "$WORKSPACE" \
             -scheme "$SCHEME" \
             -configuration Release \
             -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
             -derivedDataPath ios/build \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
             AD_HOC_CODE_SIGNING_ALLOWED=NO \
-            build
+            build 2>&1 | tee xcodebuild.log; then
+            echo "================ XCODEBUILD ERRORS ================"
+            grep -n -C 2 -E "(^| )error:|fatal error:|Command .* failed" xcodebuild.log | tail -n 60 || true
+            exit 1
+          fi
 
       - name: Package Payload/*.app into sai.ipa
         run: |
