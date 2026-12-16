@@ -18,6 +18,8 @@ export default function HomeScreen() {
     processedInBatch,
     batchTarget,
     countdownSeconds,
+    pausedForCaptcha,
+    resumeAfterCaptcha,
     startBatch,
     stopBatch,
   } = useRunContext();
@@ -63,9 +65,21 @@ export default function HomeScreen() {
         <Text style={styles.modeBody}>
           {settings.dryRunMode
             ? 'يمر التطبيق على الوظائف ويفحص النماذج دون ضغط إرسال. يمكنك تغييره من تبويب الإعدادات متى ما أردت.'
-            : 'يقدم تلقائياً بسيرتك المحفوظة في لنكد إن مع فاصل عشوائي 30 إلى 90 ثانية وتخطي الأسئلة الإضافية.'}
+            : 'يقدم تلقائياً بسيرتك المحفوظة في لنكد إن مع فاصل عشوائي 45 إلى 120 ثانية وتخطي الأسئلة الإضافية.'}
         </Text>
       </View>
+
+      {pausedForCaptcha && (
+        <View style={styles.captchaBanner}>
+          <Text style={styles.captchaTitle}>🚨 تحقق أمني مطلوب</Text>
+          <Text style={styles.captchaBody}>
+            افتح تبويب «لنكد إن»، حل الكابتشا في الصفحة، ثم عد هنا واضغط «متابعة الدفعة».
+          </Text>
+          <Pressable onPress={resumeAfterCaptcha} style={styles.resumeButton}>
+            <Text style={styles.resumeButtonText}>متابعة الدفعة</Text>
+          </Pressable>
+        </View>
+      )}
 
       {/* Daily Summary Metrics */}
       <View style={styles.metricsRow}>
@@ -101,7 +115,7 @@ export default function HomeScreen() {
         </Pressable>
       ) : isAuthenticated ? (
         <Pressable
-          onPress={startBatch}
+          onPress={() => startBatch()}
           style={({ pressed }) => [
             styles.primaryButton,
             pressed && styles.buttonPressed,
@@ -164,7 +178,7 @@ export default function HomeScreen() {
       <View style={styles.infoCard}>
         <Text style={styles.infoTitle}>ضوابط الأمان المفعّلة في «سعي»</Text>
         <Text style={styles.infoBody}>
-          • فاصل عشوائي بين 30 و90 ثانية بين كل طلب وآخر.{'\n'}
+          • فاصل عشوائي بين 45 و120 ثانية بين كل طلب وآخر مع استراحة طويلة كل 4–5 وظائف.{'\n'}
           • توقف فوري وإشعار عند ظهور كابتشا أو تحقق أمني أو 3 أخطاء متتالية.{'\n'}
           • تخطي النماذج ذات الأسئلة الإضافية بدون أي تخمين وتسجيلها «تحتاج تدخل يدوي».{'\n'}
           • عدم تكرار نفس الوظيفة أو نفس الشركة خلال 30 يوماً (في التقديم الفعلي).
@@ -322,5 +336,37 @@ const styles = StyleSheet.create({
     color: '#475569',
     textAlign: 'right',
     lineHeight: 21,
+  },
+  captchaBanner: {
+    backgroundColor: '#fef2f2',
+    borderWidth: 1,
+    borderColor: '#fecaca',
+    borderRadius: 14,
+    padding: 14,
+    gap: 8,
+  },
+  captchaTitle: {
+    fontSize: 15,
+    fontWeight: '700',
+    color: '#991b1b',
+    textAlign: 'right',
+  },
+  captchaBody: {
+    fontSize: 13,
+    color: '#7f1d1d',
+    textAlign: 'right',
+    lineHeight: 20,
+  },
+  resumeButton: {
+    minHeight: 46,
+    backgroundColor: '#059669',
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  resumeButtonText: {
+    color: '#ffffff',
+    fontSize: 14,
+    fontWeight: '700',
   },
 });

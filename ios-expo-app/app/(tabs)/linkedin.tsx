@@ -24,14 +24,75 @@ const IOS_MOBILE_SAFARI_UA =
   'Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1';
 
 const STEALTH_PRELOAD_SCRIPT = `(function() {
+  'use strict';
+  const define = (obj, prop, getter) => {
+    try { Object.defineProperty(obj, prop, { get: getter, configurable: true }); } catch(e) {}
+  };
+
+  // 1. Core headless markers
+  define(navigator, 'webdriver', () => false);
+  define(navigator, 'maxTouchPoints', () => 5);
+  define(navigator, 'hardwareConcurrency', () => 6);
+  define(navigator, 'deviceMemory', () => 4);
+  define(navigator, 'plugins', () => [1, 2, 3, 4, 5]);
+  define(navigator, 'languages', () => ['ar-SA', 'ar', 'en-US', 'en']);
+  define(navigator, 'language', () => 'ar-SA');
+  define(navigator, 'vendor', () => 'Apple Computer, Inc.');
+  define(navigator, 'platform', () => 'iPhone');
+
+  // 2. Chrome object
+  if (!window.chrome) {
+    window.chrome = {
+      runtime: {},
+      loadTimes: function() { return {}; },
+      csi: function() { return {}; },
+      app: { isInstalled: false }
+    };
+  }
+
+  // 3. Screen dimensions (iPhone 14 Pro)
   try {
-    Object.defineProperty(navigator, 'webdriver', { get: function() { return false; }, configurable: true });
-  } catch (e) {}
+    Object.defineProperty(screen, 'width', { get: () => 393, configurable: true });
+    Object.defineProperty(screen, 'height', { get: () => 852, configurable: true });
+    Object.defineProperty(screen, 'availWidth', { get: () => 393, configurable: true });
+    Object.defineProperty(screen, 'availHeight', { get: () => 852, configurable: true });
+    Object.defineProperty(screen, 'colorDepth', { get: () => 32, configurable: true });
+    Object.defineProperty(window, 'outerWidth', { get: () => window.innerWidth, configurable: true });
+    Object.defineProperty(window, 'outerHeight', { get: () => window.innerHeight, configurable: true });
+  } catch(e) {}
+
+  // 4. Permissions
   try {
-    if (!navigator.maxTouchPoints || navigator.maxTouchPoints < 5) {
-      Object.defineProperty(navigator, 'maxTouchPoints', { get: function() { return 5; }, configurable: true });
+    const origQuery = navigator.permissions && navigator.permissions.query;
+    if (origQuery) {
+      navigator.permissions.query = (params) => {
+        if (params && params.name === 'notifications') {
+          return Promise.resolve({ state: 'denied', onchange: null });
+        }
+        return origQuery.call(navigator.permissions, params);
+      };
     }
-  } catch (e) {}
+  } catch(e) {}
+
+  // 5. WebGL vendor/renderer
+  try {
+    const getParam = WebGLRenderingContext.prototype.getParameter;
+    WebGLRenderingContext.prototype.getParameter = function(p) {
+      if (p === 37445) return 'Apple Inc.';
+      if (p === 37446) return 'Apple GPU';
+      return getParam.call(this, p);
+    };
+  } catch(e) {}
+
+  // 6. Timezone
+  try {
+    const origResolved = Intl.DateTimeFormat.prototype.resolvedOptions;
+    Intl.DateTimeFormat.prototype.resolvedOptions = function() {
+      const opts = origResolved.call(this);
+      opts.timeZone = 'Asia/Riyadh';
+      return opts;
+    };
+  } catch(e) {}
 })();
 true;`;
 
@@ -152,7 +213,7 @@ export default function LinkedInScreen() {
         <View style={styles.actionsRow}>
           {sessionState === 'authenticated' && !isRunning && (
             <Pressable
-              onPress={startBatch}
+              onPress={() => startBatch()}
               style={[styles.actionButton, styles.startButton]}
             >
               <Text style={styles.startButtonText}>
@@ -215,6 +276,7 @@ export default function LinkedInScreen() {
           source={INITIAL_WEBVIEW_SOURCE}
           userAgent={IOS_MOBILE_SAFARI_UA}
           injectedJavaScriptBeforeContentLoaded={STEALTH_PRELOAD_SCRIPT}
+          injectedJavaScriptForMainFrameOnly={false}
           sharedCookiesEnabled={true}
           thirdPartyCookiesEnabled={true}
           domStorageEnabled={true}

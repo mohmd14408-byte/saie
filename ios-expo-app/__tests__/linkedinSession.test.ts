@@ -4,7 +4,10 @@ jest.mock('@react-native-async-storage/async-storage', () => ({
   removeItem: jest.fn(async () => undefined),
 }));
 
-import { resolveKnownProfileField } from '@/lib/formAgentClient';
+import {
+  normalizeAgentEndpoint,
+  resolveKnownProfileField,
+} from '@/lib/formAgentClient';
 import {
   buildClickCardIndexScript,
   buildExtractJobsScript,
@@ -390,16 +393,71 @@ describe('apply script, AI Form Agent & settings helpers', () => {
     });
   });
 
-  it('uses humanTap single-click touch cascade, pageContext, and combobox handling in injected scripts', () => {
+  it('normalizes bare published URLs to /api/ai/form-agent and resolves First/Last/Full name variations', () => {
+    expect(normalizeAgentEndpoint('https://my-app-123.run.app')).toBe(
+      'https://my-app-123.run.app/api/ai/form-agent'
+    );
+    expect(normalizeAgentEndpoint('https://my-app-123.run.app/')).toBe(
+      'https://my-app-123.run.app/api/ai/form-agent'
+    );
+    expect(
+      normalizeAgentEndpoint('https://my-app-123.run.app/api/ai/form-agent')
+    ).toBe('https://my-app-123.run.app/api/ai/form-agent');
+
+    const customNameSettings = {
+      ...DEFAULT_SETTINGS,
+      firstName: 'Mohammed',
+      lastName: 'Albahlal',
+    };
+    expect(
+      resolveKnownProfileField(
+        { id: 'n1', kind: 'text', label: 'First name*', required: true },
+        customNameSettings
+      )
+    ).toEqual({ id: 'n1', canAnswer: true, value: 'Mohammed' });
+
+    expect(
+      resolveKnownProfileField(
+        { id: 'n2', kind: 'text', label: 'Last name *', required: true },
+        customNameSettings
+      )
+    ).toEqual({ id: 'n2', canAnswer: true, value: 'Albahlal' });
+
+    expect(
+      resolveKnownProfileField(
+        { id: 'n3', kind: 'text', label: 'الاسم الاول*', required: true },
+        customNameSettings
+      )
+    ).toEqual({ id: 'n3', canAnswer: true, value: 'Mohammed' });
+
+    expect(
+      resolveKnownProfileField(
+        { id: 'n4', kind: 'text', label: 'الاسم الاخير', required: true },
+        customNameSettings
+      )
+    ).toEqual({ id: 'n4', canAnswer: true, value: 'Albahlal' });
+
+    expect(
+      resolveKnownProfileField(
+        { id: 'n5', kind: 'text', label: 'Full name*', required: true },
+        customNameSettings
+      )
+    ).toEqual({ id: 'n5', canAnswer: true, value: 'Mohammed Albahlal' });
+  });
+
+  it('uses humanTap single-click touch cascade, manualTapToAvoidCaptcha, pageContext, and combobox handling in injected scripts', () => {
     const processJs = buildProcessCurrentJobScript({
       runId: 'run_human_1',
       dryRun: true,
       aiFormAgentEnabled: true,
+      manualTapToAvoidCaptcha: true,
       excludedKeywords: [],
     });
     const fillJs = buildFillCurrentPageFormScript();
 
     expect(processJs).toContain('async function humanTap');
+    expect(processJs).toContain('var MANUAL_TAP = true');
+    expect(processJs).toContain('showTapPrompt');
     expect(processJs).toContain('extractPageContext');
     expect(processJs).toContain("kind: 'combobox'");
     expect(processJs).not.toContain('clickSafely');
@@ -415,9 +473,13 @@ describe('apply script, AI Form Agent & settings helpers', () => {
     }
   });
 
-  it('defaults settings to dryRunMode=true, aiFormAgentEnabled=true, and dailyLimit=12', () => {
+  it('defaults settings to dryRunMode=true, aiFormAgentEnabled=true, manualTapToAvoidCaptcha=true, and dailyLimit=12', () => {
     expect(DEFAULT_SETTINGS.dryRunMode).toBe(true);
     expect(DEFAULT_SETTINGS.aiFormAgentEnabled).toBe(true);
+    expect(DEFAULT_SETTINGS.manualTapToAvoidCaptcha).toBe(true);
+    expect(DEFAULT_SETTINGS.firstName).toBe('Mohammed');
+    expect(DEFAULT_SETTINGS.lastName).toBe('Albahlal');
+    expect(DEFAULT_SETTINGS.aiAgentUrl).toBe('');
     expect(DEFAULT_SETTINGS.dailyLimit).toBe(12);
     expect(DEFAULT_SETTINGS.linkedinUrl).toBe('');
     expect(DEFAULT_SETTINGS.githubUrl).toBe('');
@@ -428,5 +490,75 @@ describe('apply script, AI Form Agent & settings helpers', () => {
       'Intern',
       'Senior',
     ]);
+  });
+});
+
+describe('captcha detection, human-like tap, and field scanning', () => {
+  it('humanTap contains full event cascade', () => {
+    const js = buildProcessCurrentJobScript({
+      runId: 'run_human_cascade',
+      dryRun: false,
+      aiFormAgentEnabled: true,
+      manualTapToAvoidCaptcha: false,
+      excludedKeywords: [],
+    });
+    expect(js).toContain("dispatchEvent(new TouchEvent('touchstart'");
+    expect(js).toContain("dispatchEvent(new PointerEvent('pointerdown'");
+    expect(js).toContain("dispatchEvent(new MouseEvent('mousedown'");
+    expect(js).toContain("dispatchEvent(new MouseEvent('mouseover'");
+    expect(js).toContain('el.focus(');
+  });
+
+  it('detects captcha and emits CAPTCHA_DETECTED', () => {
+    const js = buildProcessCurrentJobScript({
+      runId: 'run_captcha',
+      dryRun: false,
+      aiFormAgentEnabled: true,
+      manualTapToAvoidCaptcha: false,
+      excludedKeywords: [],
+    });
+    expect(js).toContain('function detectCaptcha()');
+    expect(js).toContain("type: 'CAPTCHA_DETECTED'");
+    expect(js).toContain('recaptcha');
+    expect(js).toContain('hcaptcha');
+  });
+
+  it('warmup dispatches realistic scroll and mouse events', () => {
+    const js = buildProcessCurrentJobScript({
+      runId: 'run_warmup',
+      dryRun: false,
+      aiFormAgentEnabled: true,
+      manualTapToAvoidCaptcha: false,
+      excludedKeywords: [],
+    });
+    expect(js).toContain('warmupHumanBehavior');
+    expect(js).toContain('window.scrollBy');
+    expect(js).toContain("dispatchEvent(new MouseEvent('mousemove'");
+    expect(js).toContain('__SAI_WARMED_UP__');
+  });
+
+  it('random delay is strictly between 45 and 120 seconds', () => {
+    for (let i = 0; i < 50; i++) {
+      const sec = pickRandomDelaySeconds(45, 120);
+      expect(sec).toBeGreaterThanOrEqual(45);
+      expect(sec).toBeLessThanOrEqual(120);
+    }
+  });
+
+  it('fill script scans contenteditable, combobox, and textbox roles', () => {
+    const js = buildFillCurrentPageFormScript();
+    expect(js).toContain('contenteditable');
+    expect(js).toContain('combobox');
+    expect(js).toContain('textbox');
+    expect(js).toContain('applyComboboxAnswer');
+    expect(js).toContain('[role="option"]');
+  });
+
+  it('labelForControl reads aria-label, placeholder, name, and parent label', () => {
+    const js = buildFillCurrentPageFormScript();
+    expect(js).toContain('aria-label');
+    expect(js).toContain('aria-labelledby');
+    expect(js).toContain('placeholder');
+    expect(js).toContain('previousElementSibling');
   });
 });

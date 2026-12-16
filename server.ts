@@ -163,7 +163,14 @@ async function startServer() {
       for (const file of files) {
         zip.file(`sai-ios/${file.path}`, file.content);
       }
+      try {
+        const serverSource = await fs.readFile(path.resolve(__dirname, 'server.ts'), 'utf8');
+        zip.file('server.ts', serverSource);
+      } catch {
+        // Ignore if server.ts is unavailable in bundled mode
+      }
       const buffer = await zip.generateAsync({ type: 'nodebuffer' });
+      res.setHeader('Cache-Control', 'no-store');
       res.setHeader('Content-Type', 'application/zip');
       res.setHeader(
         'Content-Disposition',
@@ -611,6 +618,8 @@ async function startServer() {
       }
 
       const safeProfilePrefs = {
+        firstName: typeof userAnswers.firstName === 'string' ? userAnswers.firstName.slice(0, 60) : 'Mohammed',
+        lastName: typeof userAnswers.lastName === 'string' ? userAnswers.lastName.slice(0, 60) : 'Albahlal',
         city: typeof userAnswers.city === 'string' ? userAnswers.city.slice(0, 80) : 'الرياض',
         yearsOfExperience:
           typeof userAnswers.yearsOfExperience === 'string'

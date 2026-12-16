@@ -11,6 +11,7 @@ import {
 import { zodResolver } from '@hookform/resolvers/zod';
 import { Controller, useForm } from 'react-hook-form';
 import { useTranslation } from 'react-i18next';
+import { testAiAgentConnection } from '@/lib/formAgentClient';
 import { useRunContext } from '@/lib/RunContext';
 import { settingsSchema, type AppSettings } from '@/lib/settingsStore';
 
@@ -18,11 +19,17 @@ export default function SettingsScreen() {
   const { t } = useTranslation();
   const { settings, updateSettings } = useRunContext();
   const [savedNotice, setSavedNotice] = useState(false);
+  const [testingAgent, setTestingAgent] = useState(false);
+  const [agentTestResult, setAgentTestResult] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
 
   const {
     control,
     handleSubmit,
     reset,
+    getValues,
     formState: { errors, isSubmitting },
   } = useForm<AppSettings>({
     resolver: zodResolver(settingsSchema),
@@ -37,6 +44,15 @@ export default function SettingsScreen() {
     await updateSettings(data);
     setSavedNotice(true);
     setTimeout(() => setSavedNotice(false), 2400);
+  };
+
+  const handleTestAgent = async () => {
+    setTestingAgent(true);
+    setAgentTestResult(null);
+    const currentUrl = getValues('aiAgentUrl');
+    const result = await testAiAgentConnection(currentUrl);
+    setAgentTestResult({ ok: result.ok, message: result.message });
+    setTestingAgent(false);
   };
 
   return (
@@ -158,6 +174,81 @@ export default function SettingsScreen() {
         </View>
 
         <View style={styles.divider} />
+
+        <View style={styles.field}>
+          <Text style={styles.label}>رابط خادم الوكيل الذكي المنشور (بعد Publish)</Text>
+          <Controller
+            control={control}
+            name="aiAgentUrl"
+            render={({ field: { onChange, value } }) => (
+              <TextInput
+                style={styles.input}
+                value={value}
+                onChangeText={onChange}
+                keyboardType="url"
+                autoCapitalize="none"
+                autoCorrect={false}
+                placeholder="https://your-published-app.run.app"
+                textAlign="right"
+              />
+            )}
+          />
+          <Pressable
+            disabled={testingAgent}
+            onPress={handleTestAgent}
+            style={styles.testButton}
+          >
+            <Text style={styles.testButtonText}>
+              {testingAgent ? 'جاري اختبار الاتصال...' : 'اختبار اتصال الوكيل الذكي (Gemini)'}
+            </Text>
+          </Pressable>
+          {agentTestResult && (
+            <Text
+              style={[
+                styles.testResultText,
+                agentTestResult.ok ? styles.testResultOk : styles.testResultFail,
+              ]}
+            >
+              {agentTestResult.message}
+            </Text>
+          )}
+        </View>
+
+        <View style={styles.divider} />
+
+        <View style={styles.field}>
+          <Text style={styles.label}>الاسم الأول (First Name)</Text>
+          <Controller
+            control={control}
+            name="firstName"
+            render={({ field: { onChange, value } }) => (
+              <TextInput
+                style={styles.input}
+                value={value}
+                onChangeText={onChange}
+                placeholder="Mohammed"
+                textAlign="right"
+              />
+            )}
+          />
+        </View>
+
+        <View style={styles.field}>
+          <Text style={styles.label}>الاسم الأخير / العائلة (Last Name)</Text>
+          <Controller
+            control={control}
+            name="lastName"
+            render={({ field: { onChange, value } }) => (
+              <TextInput
+                style={styles.input}
+                value={value}
+                onChangeText={onChange}
+                placeholder="Albahlal"
+                textAlign="right"
+              />
+            )}
+          />
+        </View>
 
         <View style={styles.field}>
           <Text style={styles.label}>سنوات الخبرة</Text>
@@ -370,6 +461,28 @@ export default function SettingsScreen() {
         <View style={styles.switchRow}>
           <Controller
             control={control}
+            name="manualTapToAvoidCaptcha"
+            render={({ field: { onChange, value } }) => (
+              <Switch
+                value={value}
+                onValueChange={onChange}
+                trackColor={{ false: '#cbd5e1', true: '#059669' }}
+              />
+            )}
+          />
+          <View style={styles.switchTextWrap}>
+            <Text style={styles.switchTitle}>تجنب الكابتشا (تضغط التقديم والإرسال بإصبعك)</Text>
+            <Text style={styles.switchDesc}>
+              مُوصى به: لنكد إن يكشف الضغط البرمجي على آيفون. هذا الوضع يفتح الوظيفة ويُبرز الزر بالأخضر فتضغطه بإصبعك ضغطة حقيقية دون كابتشا، والوكيل يكمل تعبئة جميع الحقول تلقائياً.
+            </Text>
+          </View>
+        </View>
+
+        <View style={styles.divider} />
+
+        <View style={styles.switchRow}>
+          <Controller
+            control={control}
             name="dryRunMode"
             render={({ field: { onChange, value } }) => (
               <Switch
@@ -547,5 +660,33 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: '#047857',
     textAlign: 'center',
+  },
+  testButton: {
+    marginTop: 4,
+    minHeight: 40,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#0f172a',
+    backgroundColor: '#f1f5f9',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 12,
+  },
+  testButtonText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#0f172a',
+  },
+  testResultText: {
+    fontSize: 12,
+    fontWeight: '600',
+    textAlign: 'right',
+    lineHeight: 18,
+  },
+  testResultOk: {
+    color: '#047857',
+  },
+  testResultFail: {
+    color: '#be123c',
   },
 });

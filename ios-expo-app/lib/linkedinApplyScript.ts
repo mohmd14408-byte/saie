@@ -65,7 +65,8 @@ export type ScriptBridgeMessage =
     }
   | { type: 'JOB_SKIPPED'; reason: string; resolvedJobId?: string }
   | { type: 'JOB_FAILED'; reason: string; resolvedJobId?: string }
-  | { type: 'SECURITY_STOP'; reason: string };
+  | { type: 'SECURITY_STOP'; reason: string }
+  | { type: 'CAPTCHA_DETECTED'; url?: string; timestamp?: number };
 
 /**
  * Builds LinkedIn Jobs search URL.
@@ -88,12 +89,12 @@ export function buildLinkedInEasyApplySearchUrl(
 }
 
 /**
- * Picks a random human-like delay in seconds strictly within [minSec, maxSec] (default 30–90s).
+ * Picks a random non-linear human-like delay in seconds within [min, max] (default 45–120s).
  */
-export function pickRandomDelaySeconds(minSec = 30, maxSec = 90): number {
-  const min = Math.max(30, Math.floor(minSec));
-  const max = Math.max(min, Math.floor(maxSec));
-  return Math.floor(Math.random() * (max - min + 1)) + min;
+export function pickRandomDelaySeconds(min = 45, max = 120): number {
+  const u = Math.random();
+  const biased = min + (max - min) * Math.pow(u, 0.7);
+  return Math.floor(biased);
 }
 
 /**
@@ -200,197 +201,257 @@ const SHARED_FORM_DOM_HELPERS = `
     return rect.width > 0 && rect.height > 0;
   }
 
+  function detectCaptcha() {
+    return !!document.querySelector(
+      'iframe[src*="captcha"], iframe[src*="recaptcha"], iframe[src*="hcaptcha"],' +
+      '[class*="captcha"], [id*="captcha"],' +
+      'iframe[src*="challenge"], form[action*="checkpoint"],' +
+      '[class*="security-challenge"], [class*="security_verification"]'
+    );
+  }
+
+  async function warmupHumanBehavior() {
+    if (window.__SAI_WARMED_UP__) return;
+    window.__SAI_WARMED_UP__ = true;
+
+    var scrolls = 2 + Math.floor(Math.random() * 3);
+    for (var i = 0; i < scrolls; i++) {
+      var dy = (Math.random() - 0.5) * 500;
+      try { window.scrollBy({ top: dy, behavior: 'smooth' }); } catch (e) {}
+      await sleep(350 + Math.random() * 600);
+    }
+
+    var moves = 3 + Math.floor(Math.random() * 4);
+    for (var j = 0; j < moves; j++) {
+      var x = 50 + Math.random() * Math.max(100, (window.innerWidth || 393) - 100);
+      var y = 50 + Math.random() * Math.max(100, (window.innerHeight || 852) - 100);
+      try {
+        if (document.body) {
+          document.body.dispatchEvent(new MouseEvent('mousemove', {
+            bubbles: true, clientX: x, clientY: y
+          }));
+        }
+      } catch (e) {}
+      await sleep(150 + Math.random() * 250);
+    }
+
+    await sleep(500 + Math.random() * 800);
+  }
+
   /**
-   * Realistic single-finger iOS Safari tap simulation.
-   * Smoothly scrolls element into view, computes natural jittered coordinates inside the
-   * visible hit box, resolves the true hit target via elementFromPoint, and dispatches ONE
-   * complete pointer -> touch -> hold (55-125ms) -> pointerup/touchend -> mouse -> click cascade.
-   * Never double-clicks.
+   * Realistic single-finger iOS Safari tap simulation with full event cascade:
+   * Hover -> Focus -> TouchEvents -> PointerEvents -> MouseEvents -> Click.
    */
   async function humanTap(el) {
-    if (!el) return;
+    if (!el) return false;
+
+    var style = getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden') return false;
+    var rect = el.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return false;
+
     try {
-      el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
     } catch (e) {
       try { el.scrollIntoView(true); } catch (e2) {}
     }
-    await humanPause(240, 460);
+    await sleep(450 + Math.random() * 650);
 
-    var rect = el.getBoundingClientRect();
-    var jitterX = (Math.random() - 0.5) * Math.min(rect.width * 0.3, 18);
-    var jitterY = (Math.random() - 0.5) * Math.min(rect.height * 0.3, 12);
-    var cx = Math.max(2, Math.min(window.innerWidth - 2, rect.left + rect.width / 2 + jitterX));
-    var cy = Math.max(2, Math.min(window.innerHeight - 2, rect.top + rect.height / 2 + jitterY));
-    var sx = cx + (window.screenX || 0);
-    var sy = cy + (window.screenY || 0) + 88;
+    rect = el.getBoundingClientRect();
+    var jitterX = (Math.random() - 0.5) * rect.width * 0.35;
+    var jitterY = (Math.random() - 0.5) * rect.height * 0.35;
+    var cx = rect.left + rect.width / 2 + jitterX;
+    var cy = rect.top + rect.height / 2 + jitterY;
 
-    var hit = el;
-    try {
-      var topEl = document.elementFromPoint(cx, cy);
-      if (topEl && (topEl === el || el.contains(topEl))) {
-        hit = topEl;
-      }
-    } catch (e) {}
+    // 1. Hover
+    try { el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, cancelable: true, clientX: cx, clientY: cy })); } catch (e) {}
+    try { el.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, cancelable: true, clientX: cx - 8, clientY: cy - 8 })); } catch (e) {}
+    await sleep(60 + Math.random() * 90);
+    try { el.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, cancelable: true, clientX: cx, clientY: cy })); } catch (e) {}
+    await sleep(35 + Math.random() * 50);
+    try { el.dispatchEvent(new MouseEvent('mouseenter', { bubbles: false, cancelable: true, clientX: cx, clientY: cy })); } catch (e) {}
 
-    var pOpts = {
-      bubbles: true,
-      cancelable: true,
-      composed: true,
-      view: window,
-      clientX: cx,
-      clientY: cy,
-      screenX: sx,
-      screenY: sy,
-      pointerId: 1,
-      pointerType: 'touch',
-      isPrimary: true,
-      width: 14,
-      height: 14,
-      pressure: 0.5,
-      button: 0,
-      buttons: 1
-    };
+    // 2. Focus
+    try { el.focus({ preventScroll: true }); } catch (e) {}
+    await sleep(25 + Math.random() * 40);
 
-    try { hit.dispatchEvent(new PointerEvent('pointerover', pOpts)); } catch (e) {}
-    try { hit.dispatchEvent(new PointerEvent('pointerenter', Object.assign({}, pOpts, { bubbles: false }))); } catch (e) {}
-    try { hit.dispatchEvent(new PointerEvent('pointerdown', pOpts)); } catch (e) {}
-
-    var touchObj = null;
+    // 3. TouchEvents
     try {
       if (typeof Touch === 'function' && typeof TouchEvent === 'function') {
-        touchObj = new Touch({
-          identifier: Date.now() % 100000,
-          target: hit,
-          clientX: cx,
-          clientY: cy,
-          pageX: cx + window.scrollX,
-          pageY: cy + window.scrollY,
-          screenX: sx,
-          screenY: sy,
-          radiusX: 11,
-          radiusY: 11,
-          rotationAngle: 0,
-          force: 0.6
-        });
-        hit.dispatchEvent(new TouchEvent('touchstart', {
-          bubbles: true,
-          cancelable: true,
-          composed: true,
-          view: window,
-          touches: [touchObj],
-          targetTouches: [touchObj],
-          changedTouches: [touchObj]
+        var touchPt = new Touch({ identifier: 1, target: el, clientX: cx, clientY: cy, radiusX: 12, radiusY: 12, force: 1 });
+        el.dispatchEvent(new TouchEvent('touchstart', {
+          bubbles: true, cancelable: true, composed: true,
+          touches: [touchPt], targetTouches: [touchPt], changedTouches: [touchPt]
         }));
+        await sleep(50 + Math.random() * 55);
+        el.dispatchEvent(new TouchEvent('touchmove', {
+          bubbles: true, cancelable: true, composed: true,
+          touches: [touchPt], targetTouches: [touchPt], changedTouches: [touchPt]
+        }));
+        await sleep(15 + Math.random() * 30);
+        el.dispatchEvent(new TouchEvent('touchend', {
+          bubbles: true, cancelable: true, composed: true,
+          touches: [], targetTouches: [], changedTouches: [touchPt]
+        }));
+        await sleep(30 + Math.random() * 50);
       }
     } catch (e) {}
 
-    await humanPause(55, 125);
-
-    try { hit.dispatchEvent(new PointerEvent('pointerup', Object.assign({}, pOpts, { pressure: 0, buttons: 0 }))); } catch (e) {}
+    // 4. PointerEvents
     try {
-      if (touchObj && typeof TouchEvent === 'function') {
-        hit.dispatchEvent(new TouchEvent('touchend', {
-          bubbles: true,
-          cancelable: true,
-          composed: true,
-          view: window,
-          touches: [],
-          targetTouches: [],
-          changedTouches: [touchObj]
+      if (typeof PointerEvent === 'function') {
+        el.dispatchEvent(new PointerEvent('pointerdown', {
+          bubbles: true, cancelable: true, composed: true,
+          clientX: cx, clientY: cy,
+          pointerId: 1, pointerType: 'touch', isPrimary: true,
+          width: 24, height: 24, pressure: 1
         }));
+        await sleep(45 + Math.random() * 55);
+        el.dispatchEvent(new PointerEvent('pointerup', {
+          bubbles: true, cancelable: true, composed: true,
+          clientX: cx, clientY: cy,
+          pointerId: 1, pointerType: 'touch', isPrimary: true,
+          width: 24, height: 24, pressure: 0
+        }));
+        await sleep(15 + Math.random() * 25);
       }
     } catch (e) {}
 
-    var mOpts = {
-      bubbles: true,
-      cancelable: true,
-      composed: true,
-      view: window,
-      detail: 1,
-      clientX: cx,
-      clientY: cy,
-      screenX: sx,
-      screenY: sy,
-      button: 0,
-      buttons: 1
-    };
-    try { hit.dispatchEvent(new MouseEvent('mousedown', mOpts)); } catch (e) {}
-    try { el.focus && el.focus({ preventScroll: true }); } catch (e) {}
-    try { hit.dispatchEvent(new MouseEvent('mouseup', Object.assign({}, mOpts, { buttons: 0 }))); } catch (e) {}
-    // Dispatch ONE single click event with realistic coordinates (never followed by a second el.click())
-    var beforeHref = location.href;
-    var notCancelled = true;
+    // 5. MouseEvents
+    try { el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, clientX: cx, clientY: cy })); } catch (e) {}
+    await sleep(35 + Math.random() * 45);
+    try { el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, clientX: cx, clientY: cy })); } catch (e) {}
+    await sleep(15 + Math.random() * 20);
+
+    // 6. Final Click
+    el.click();
+    return true;
+  }
+
+  async function applyComboboxAnswer(el, value) {
+    if (!el || !value) return false;
     try {
-      notCancelled = hit.dispatchEvent(new MouseEvent('click', Object.assign({}, mOpts, { buttons: 0 })));
+      try { el.focus({ preventScroll: false }); } catch (e) {}
+      await sleep(150 + Math.random() * 100);
+      try { el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); } catch (e) {}
+      el.click();
+      await sleep(250 + Math.random() * 200);
+
+      var listId = el.getAttribute('aria-controls') || el.getAttribute('aria-owns');
+      var listEl = listId ? document.getElementById(listId) : null;
+      var optionSel = listEl
+        ? '[role="option"], [role="menuitem"]'
+        : '[role="option"], [role="menuitem"], .select__option, li[data-value], [data-option-index]';
+
+      var options = Array.prototype.slice.call((listEl || document).querySelectorAll(optionSel));
+      if (options.length === 0) {
+        options = deepAll(optionSel, listEl || document).filter(isVisible);
+      }
+      var normalized = String(value).trim().toLowerCase();
+
+      var target = options.find(function(o) { return (o.textContent || '').trim().toLowerCase() === normalized; });
+      if (!target) target = options.find(function(o) { return (o.textContent || '').trim().toLowerCase().indexOf(normalized) !== -1; });
+      if (!target) target = options.find(function(o) {
+        var ot = (o.textContent || '').trim().toLowerCase();
+        return ot.length > 1 && normalized.indexOf(ot) !== -1;
+      });
+
+      if (!target) {
+        try { el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); } catch (e) {}
+        return false;
+      }
+
+      try {
+        target.scrollIntoView({ block: 'center' });
+        await sleep(80 + Math.random() * 60);
+        target.click();
+        await sleep(120 + Math.random() * 100);
+      } catch (e) {
+        return false;
+      }
+      return true;
     } catch (e) {
-      try { el.click(); } catch (e2) {}
-      return;
-    }
-    var anchorEl = el.tagName === 'A' ? el : (el.closest ? el.closest('a[href]') : null);
-    if (notCancelled && anchorEl && anchorEl.href && /^https?:/i.test(anchorEl.href) && anchorEl.href !== beforeHref) {
-      await humanPause(120, 220);
-      if (location.href === beforeHref && !document.querySelector('dialog[open], [role="dialog"], [aria-modal="true"]')) {
-        try { window.location.assign(anchorEl.href); } catch (e) {}
-      }
+      return false;
     }
   }
 
   function labelForControl(container, el) {
-    var aria = normalize(el.getAttribute('aria-label') || '');
-    if (aria && aria.length >= 2) return aria;
+    if (!el) {
+      el = container;
+      container = document;
+    }
+    if (!el) return '';
+
+    // 1. aria-label
+    var ariaLabel = el.getAttribute('aria-label');
+    if (ariaLabel && ariaLabel.trim()) return ariaLabel.trim();
+
+    // 2. aria-labelledby
     var labelledBy = el.getAttribute('aria-labelledby');
     if (labelledBy) {
-      var rootNode = el.getRootNode();
+      var rootNode = el.getRootNode ? el.getRootNode() : document;
       var parts = labelledBy.split(/\\s+/);
       var combined = [];
       for (var p = 0; p < parts.length; p++) {
-        var refEl = rootNode.getElementById ? rootNode.getElementById(parts[p]) : document.getElementById(parts[p]);
-        if (refEl) {
-          var refTxt = normalize(refEl.innerText || refEl.textContent || '');
-          if (refTxt) combined.push(refTxt);
-        }
+        var ref = (rootNode && rootNode.getElementById ? rootNode.getElementById(parts[p]) : null) || document.getElementById(parts[p]);
+        if (ref && ref.textContent && ref.textContent.trim()) combined.push(ref.textContent.trim());
       }
       if (combined.length) return combined.join(' ').slice(0, 260);
     }
-    var id = el.getAttribute('id');
-    if (id) {
+
+    // 3. label[for="..."]
+    if (el.id) {
       try {
-        var lbl = container.querySelector('label[for="' + id.replace(/"/g, '\\\\"') + '"]') ||
-          document.querySelector('label[for="' + id.replace(/"/g, '\\\\"') + '"]');
-        if (lbl) {
-          var lblTxt = normalize(lbl.innerText || lbl.textContent || '');
-          if (lblTxt) return lblTxt.slice(0, 260);
-        }
+        var escapedId = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(el.id) : el.id.replace(/"/g, '\\\\"');
+        var lbl = (container && container.querySelector ? container.querySelector('label[for="' + escapedId + '"]') : null) ||
+          document.querySelector('label[for="' + escapedId + '"]');
+        if (lbl && lbl.textContent && lbl.textContent.trim()) return lbl.textContent.trim().slice(0, 260);
       } catch (e) {}
     }
-    var parentLbl = el.closest('label');
-    if (parentLbl) {
-      var pTxt = normalize(parentLbl.innerText || parentLbl.textContent || '');
-      if (pTxt) return pTxt.slice(0, 260);
+
+    // 4. Parent <label>
+    var parentLabel = el.closest ? el.closest('label') : null;
+    if (parentLabel && parentLabel.textContent) {
+      var pTxt = parentLabel.textContent.trim();
+      if (pTxt.length > 0 && pTxt.length < 200) return pTxt;
     }
-    if (el.previousElementSibling) {
-      var prevTag = (el.previousElementSibling.tagName || '').toLowerCase();
-      if (prevTag === 'label' || prevTag === 'span' || prevTag === 'p' || prevTag === 'div') {
-        var prevTxt = normalize(el.previousElementSibling.innerText || el.previousElementSibling.textContent || '');
-        if (prevTxt && prevTxt.length >= 2 && prevTxt.length <= 140) return prevTxt;
+
+    // 5. placeholder
+    var ph = el.getAttribute('placeholder');
+    if (ph && ph.trim()) return ph.trim();
+
+    // 6. name / title
+    var nm = el.getAttribute('name') || el.getAttribute('title');
+    if (nm && nm.trim()) return nm.trim().replace(/[_\\[\\]]/g, ' ');
+
+    // 7. Closest form group / fieldset / question container
+    var groupContainer = el.closest ? el.closest('fieldset, [role="group"], .form-group, .field, [class*="question"], [class*="form-row"]') : null;
+    if (groupContainer) {
+      var legend = groupContainer.querySelector('legend, .label, [class*="label"], [class*="question"]');
+      if (legend && legend !== el && legend.textContent && legend.textContent.trim()) {
+        return legend.textContent.trim().slice(0, 150);
       }
+      var cTxt = (groupContainer.textContent || '').trim().slice(0, 150);
+      if (cTxt) return cTxt;
     }
-    var placeholder = normalize(el.getAttribute('placeholder') || '');
-    var cur = el.parentElement;
-    for (var depth = 0; depth < 3 && cur && cur !== container && cur !== document.body; depth++) {
-      var heading = cur.querySelector('legend, label, h3, h4, [class*="label" i]');
-      if (heading && heading !== el && !heading.contains(el)) {
-        var hTxt = normalize(heading.innerText || heading.textContent || '');
-        if (hTxt && hTxt.length >= 2 && hTxt.length <= 220) return hTxt.slice(0, 260);
+
+    // 8. previousElementSibling loop
+    var prev = el.previousElementSibling;
+    while (prev) {
+      if (prev.tagName === 'LABEL' || (prev.classList && prev.classList.contains('label'))) {
+        var prevTxt = (prev.textContent || '').trim();
+        if (prevTxt) return prevTxt.slice(0, 150);
       }
-      cur = cur.parentElement;
+      prev = prev.previousElementSibling;
     }
-    return placeholder.slice(0, 200);
+
+    return '';
   }
 
   function isControlRequired(el, labelText) {
     if (el.required) return true;
     if (el.getAttribute('aria-required') === 'true') return true;
+    if (el.closest && el.closest('[aria-required="true"]') !== null) return true;
     if (/\\*|مطلوب|required/i.test(labelText || '')) return true;
     return false;
   }
@@ -431,8 +492,21 @@ const SHARED_FORM_DOM_HELPERS = `
     try { el.dispatchEvent(new Event('blur', { bubbles: true })); } catch (e) {}
   }
 
+  function findFieldElement(container, fieldId) {
+    var scope = container || document;
+    var byAttr = deepAll('[data-sai-field-id="' + fieldId.replace(/"/g, '\\\\"') + '"]', scope)[0];
+    if (byAttr) return byAttr;
+    try {
+      var byId = document.getElementById(fieldId);
+      if (byId) return byId;
+    } catch (e) {}
+    return null;
+  }
+
   function scanUnansweredFields(container, includeOptionalText) {
+    var scope = container || document;
     var fields = [];
+    var seen = new Set();
     var counter = 0;
 
     function nextId() {
@@ -440,90 +514,120 @@ const SHARED_FORM_DOM_HELPERS = `
       return 'sai_f_' + counter;
     }
 
-    // 1. Text / number / email / tel / url / textarea inputs
-    var inputs = deepAll(
-      'input:not([type="hidden"]):not([type="file"]):not([type="search"]):not([type="radio"]):not([type="checkbox"]):not([type="submit"]):not([type="button"]), textarea',
-      container
-    );
-    for (var i = 0; i < inputs.length; i++) {
-      var inp = inputs[i];
-      if (!isVisible(inp) || inp.disabled || inp.readOnly) continue;
-      // Skip inputs that act as ARIA comboboxes — handled in section 2b
-      if (inp.getAttribute('role') === 'combobox') continue;
-      var val = normalize(inp.value || '');
-      if (val) continue;
-      var lbl = labelForControl(container, inp);
+    // 1. Inputs, textareas, selects, contenteditable, combobox, textbox, listbox
+    var selectors = [
+      'input:not([type="hidden"]):not([type="file"]):not([type="search"]):not([type="radio"]):not([type="checkbox"]):not([type="submit"]):not([type="button"]):not([type="image"]):not([type="reset"])',
+      'textarea',
+      'select',
+      '[contenteditable="true"]',
+      '[role="combobox"]:not([aria-disabled="true"])',
+      'button[aria-haspopup="listbox"]:not([aria-disabled="true"])',
+      '[role="textbox"]:not([aria-disabled="true"])',
+      '[role="listbox"]'
+    ];
+    var elements = deepAll(selectors.join(','), scope);
+
+    for (var i = 0; i < elements.length; i++) {
+      var el = elements[i];
+      if (seen.has(el)) continue;
+      if (!isVisible(el) || el.disabled || el.readOnly || el.getAttribute('aria-disabled') === 'true') continue;
+
+      var role = el.getAttribute('role') || '';
+      var isCombobox = role === 'combobox' || el.getAttribute('aria-haspopup') === 'listbox' || role === 'listbox';
+
+      if (el.tagName === 'SELECT') {
+        var selectedOpt = el.options && el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null;
+        var selVal = normalize(el.value || '');
+        var selText = normalize(selectedOpt ? selectedOpt.text : '');
+        var isPlaceholder = !selVal || /^(select an option|select|اختر|اختيار|choose|--)/i.test(selText);
+        if (!isPlaceholder && !el.dataset.saiFilled) continue;
+        if (el.dataset.saiFilled) continue;
+
+        var selLbl = labelForControl(scope, el) || 'قائمة اختيار';
+        var options = [];
+        for (var o = 0; o < el.options.length; o++) {
+          var optTxt = normalize(el.options[o].text || '');
+          if (optTxt && !/^(select an option|select|اختر|اختيار|choose|--)/i.test(optTxt)) {
+            options.push(optTxt);
+          }
+        }
+        if (options.length === 0) continue;
+
+        seen.add(el);
+        var sfid = nextId();
+        el.setAttribute('data-sai-field-id', sfid);
+        fields.push({
+          id: sfid,
+          kind: 'select',
+          label: selLbl,
+          required: isControlRequired(el, selLbl) || true,
+          options: options.slice(0, 25)
+        });
+        continue;
+      }
+
+      if (isCombobox) {
+        if (el.dataset.saiFilled) continue;
+        var comboVal = normalize(el.value || el.innerText || '');
+        var comboPlaceholder = !comboVal || /^(select an option|select|please select|choose|اختر|اختيار|--)/i.test(comboVal);
+        if (!comboPlaceholder) continue;
+        var comboLbl = labelForControl(scope, el);
+        if (!comboLbl) continue;
+        var comboReq = isControlRequired(el, comboLbl);
+        if (!comboReq && !includeOptionalText) continue;
+
+        var comboOptions = undefined;
+        var listId = el.getAttribute('aria-controls') || el.getAttribute('aria-owns');
+        if (listId) {
+          var listEl = document.getElementById(listId);
+          if (listEl) {
+            var parsedOpts = Array.prototype.slice.call(listEl.querySelectorAll('[role="option"]'))
+              .map(function(o) { return (o.textContent || '').trim(); })
+              .filter(Boolean);
+            if (parsedOpts.length > 0) comboOptions = parsedOpts.slice(0, 25);
+          }
+        }
+
+        seen.add(el);
+        var cfid2 = nextId();
+        el.setAttribute('data-sai-field-id', cfid2);
+        fields.push({
+          id: cfid2,
+          kind: 'combobox',
+          label: comboLbl,
+          required: comboReq,
+          options: comboOptions
+        });
+        continue;
+      }
+
+      if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
+        if (el.value && el.value.trim().length > 0 && !el.dataset.saiFilled) continue;
+        if (el.dataset.saiFilled) continue;
+      } else if (el.isContentEditable || role === 'textbox') {
+        if (el.textContent && el.textContent.trim().length > 0 && !el.dataset.saiFilled) continue;
+        if (el.dataset.saiFilled) continue;
+      }
+
+      var lbl = labelForControl(scope, el);
       if (!lbl) continue;
-      var req = isControlRequired(inp, lbl);
+      var req = isControlRequired(el, lbl);
       if (!req && !includeOptionalText) continue;
 
+      seen.add(el);
       var fid = nextId();
-      inp.setAttribute('data-sai-field-id', fid);
-      var inputType = (inp.getAttribute('type') || '').toLowerCase();
-      var kind = inp.tagName === 'TEXTAREA'
+      el.setAttribute('data-sai-field-id', fid);
+      var inputType = (el.getAttribute('type') || '').toLowerCase();
+      var kind = el.tagName === 'TEXTAREA'
         ? 'textarea'
-        : (inputType === 'number' || inp.getAttribute('inputmode') === 'numeric' || inp.getAttribute('inputmode') === 'decimal' ? 'number' : 'text');
+        : (el.isContentEditable || role === 'textbox'
+          ? 'text'
+          : (inputType === 'number' || el.getAttribute('inputmode') === 'numeric' || el.getAttribute('inputmode') === 'decimal' ? 'number' : 'text'));
       fields.push({ id: fid, kind: kind, label: lbl, required: req });
     }
 
-    // 2. Native <select> dropdowns still on empty/placeholder
-    var selects = deepAll('select', container);
-    for (var j = 0; j < selects.length; j++) {
-      var sel = selects[j];
-      if (!isVisible(sel) || sel.disabled) continue;
-      var selectedOpt = sel.options && sel.selectedIndex >= 0 ? sel.options[sel.selectedIndex] : null;
-      var selVal = normalize(sel.value || '');
-      var selText = normalize(selectedOpt ? selectedOpt.text : '');
-      var isPlaceholder = !selVal || /^(select an option|select|اختر|اختيار|choose|--)/i.test(selText);
-      if (!isPlaceholder) continue;
-
-      var selLbl = labelForControl(container, sel) || 'قائمة اختيار';
-      var options = [];
-      for (var o = 0; o < sel.options.length; o++) {
-        var optTxt = normalize(sel.options[o].text || '');
-        if (optTxt && !/^(select an option|select|اختر|اختيار|choose|--)/i.test(optTxt)) {
-          options.push(optTxt);
-        }
-      }
-      if (options.length === 0) continue;
-
-      var sfid = nextId();
-      sel.setAttribute('data-sai-field-id', sfid);
-      fields.push({
-        id: sfid,
-        kind: 'select',
-        label: selLbl,
-        required: isControlRequired(sel, selLbl) || true,
-        options: options.slice(0, 25)
-      });
-    }
-
-    // 2b. Custom ARIA Comboboxes / React-Select / ATS listboxes (Greenhouse, Personio, Workday, LinkedIn)
-    var combos = deepAll('[role="combobox"], button[aria-haspopup="listbox"]', container);
-    for (var cbIdx = 0; cbIdx < combos.length; cbIdx++) {
-      var combo = combos[cbIdx];
-      if (!isVisible(combo) || combo.disabled || combo.getAttribute('aria-disabled') === 'true') continue;
-      if (combo.getAttribute('data-sai-field-id')) continue;
-      var comboVal = normalize(combo.value || combo.innerText || '');
-      var comboPlaceholder = !comboVal || /^(select an option|select|please select|choose|اختر|اختيار|--)/i.test(comboVal);
-      if (!comboPlaceholder) continue;
-      var comboLbl = labelForControl(container, combo);
-      if (!comboLbl) continue;
-      var comboReq = isControlRequired(combo, comboLbl);
-      if (!comboReq && !includeOptionalText) continue;
-
-      var cfid2 = nextId();
-      combo.setAttribute('data-sai-field-id', cfid2);
-      fields.push({
-        id: cfid2,
-        kind: 'combobox',
-        label: comboLbl,
-        required: comboReq
-      });
-    }
-
-    // 3. Radio groups (native <input type="radio"> AND custom [role="radio"])
-    var groups = deepAll('fieldset, [role="radiogroup"]', container);
+    // 2. Radio groups (native <input type="radio"> AND custom [role="radio"])
+    var groups = deepAll('fieldset, [role="radiogroup"]', scope);
     for (var k = 0; k < groups.length; k++) {
       var grp = groups[k];
       if (!isVisible(grp)) continue;
@@ -561,14 +665,14 @@ const SHARED_FORM_DOM_HELPERS = `
       });
     }
 
-    // 4. Required unchecked checkboxes (skips optional "Follow company")
-    var checkboxes = deepAll('input[type="checkbox"], [role="checkbox"]', container);
+    // 3. Required unchecked checkboxes (skips optional "Follow company")
+    var checkboxes = deepAll('input[type="checkbox"], [role="checkbox"]', scope);
     for (var c = 0; c < checkboxes.length; c++) {
       var cb = checkboxes[c];
       var isNativeCb = cb.tagName === 'INPUT';
       var isChecked = isNativeCb ? cb.checked : cb.getAttribute('aria-checked') === 'true';
       if (!(isVisible(cb) || isVisible(cb.closest('label') || cb.parentElement)) || cb.disabled || isChecked) continue;
-      var cbLbl = labelForControl(container, cb);
+      var cbLbl = labelForControl(scope, cb);
       var cbReq = isControlRequired(cb, cbLbl);
       if (!cbReq) continue;
 
@@ -582,7 +686,7 @@ const SHARED_FORM_DOM_HELPERS = `
       });
     }
 
-    return fields.slice(0, 20);
+    return fields.slice(0, 25);
   }
 
   function requestAnswersFromNativeAgent(jobTitle, company, fields, pageContext) {
@@ -638,77 +742,64 @@ const SHARED_FORM_DOM_HELPERS = `
         continue;
       }
 
-      var el = deepAll('[data-sai-field-id="' + f.id + '"]', container)[0];
+      var el = findFieldElement(container, f.id);
       if (!el) continue;
 
-      if (f.kind === 'text' || f.kind === 'number' || f.kind === 'textarea') {
-        var cleanVal = f.kind === 'number'
-          ? (String(ans.value || '').replace(/[^\\d.]/g, '') || String(ans.value || ''))
-          : String(ans.value || '');
-        if (!cleanVal) continue;
-        await humanFillInput(el, cleanVal);
-        filledCount += 1;
-      } else if (f.kind === 'select') {
-        var targetLower = normalize(ans.value).toLowerCase();
-        var matchedIdx = -1;
-        for (var o = 0; o < el.options.length; o++) {
-          var optTxt = normalize(el.options[o].text || '').toLowerCase();
-          var optVal = normalize(el.options[o].value || '').toLowerCase();
-          if (optTxt === targetLower || optVal === targetLower) {
-            matchedIdx = o;
-            break;
-          }
+      if (f.kind === 'combobox') {
+        var comboOk = await applyComboboxAnswer(el, ans.value);
+        if (!comboOk && el.tagName === 'INPUT') {
+          await humanFillInput(el, String(ans.value || ''));
+          await sleep(250 + Math.random() * 150);
+          comboOk = await applyComboboxAnswer(el, ans.value) || Boolean(normalize(el.value || ''));
         }
-        if (matchedIdx === -1) {
-          for (var o2 = 0; o2 < el.options.length; o2++) {
-            var optTxt2 = normalize(el.options[o2].text || '').toLowerCase();
-            if (optTxt2 && targetLower && (optTxt2.indexOf(targetLower) !== -1 || targetLower.indexOf(optTxt2) !== -1)) {
-              matchedIdx = o2;
-              break;
-            }
-          }
+        if (comboOk) {
+          el.dataset.saiFilled = '1';
+          filledCount += 1;
+        } else if (f.required && !unanswerableReason) {
+          unanswerableReason = 'لم يتطابق خيار القائمة للسؤال: ' + f.label.slice(0, 70);
         }
-        if (matchedIdx >= 0) {
-          el.selectedIndex = matchedIdx;
-          el.dispatchEvent(new Event('input', { bubbles: true }));
+        continue;
+      }
+
+      if (f.kind === 'select') {
+        var targetLower = String(ans.value || '').trim().toLowerCase();
+        var opt = Array.prototype.slice.call(el.options || []).find(function(o) {
+          return (o.textContent || '').trim().toLowerCase() === targetLower ||
+            (o.value || '').trim().toLowerCase() === targetLower;
+        }) || Array.prototype.slice.call(el.options || []).find(function(o) {
+          var ot = (o.textContent || '').trim().toLowerCase();
+          return ot && targetLower && (ot.indexOf(targetLower) !== -1 || targetLower.indexOf(ot) !== -1);
+        });
+        if (opt) {
+          el.value = opt.value;
           el.dispatchEvent(new Event('change', { bubbles: true }));
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dataset.saiFilled = '1';
           await humanPause(120, 220);
           filledCount += 1;
         } else if (f.required && !unanswerableReason) {
           unanswerableReason = 'لم يتطابق خيار القائمة للسؤال: ' + f.label.slice(0, 70);
         }
-      } else if (f.kind === 'combobox') {
-        var targetCombo = normalize(ans.value).toLowerCase();
-        await humanTap(el);
-        await humanPause(300, 500);
-        if (el.tagName === 'INPUT') {
-          await humanFillInput(el, String(ans.value || ''));
-          await humanPause(300, 500);
+        continue;
+      }
+
+      if (f.kind === 'text' || f.kind === 'textarea' || f.kind === 'number') {
+        var cleanVal = f.kind === 'number'
+          ? (String(ans.value || '').replace(/[^\\d.]/g, '') || String(ans.value || ''))
+          : String(ans.value || '');
+        if (!cleanVal) continue;
+        if (el.isContentEditable) {
+          el.textContent = cleanVal;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+        } else {
+          await humanFillInput(el, cleanVal);
         }
-        var listboxOpts = deepAll('[role="option"], [role="listbox"] li', document).filter(isVisible);
-        var bestOpt = null;
-        for (var lo = 0; lo < listboxOpts.length; lo++) {
-          var loTxt = normalize(listboxOpts[lo].innerText || listboxOpts[lo].textContent || '').toLowerCase();
-          if (loTxt === targetCombo) { bestOpt = listboxOpts[lo]; break; }
-        }
-        if (!bestOpt) {
-          for (var lo2 = 0; lo2 < listboxOpts.length; lo2++) {
-            var loTxt2 = normalize(listboxOpts[lo2].innerText || listboxOpts[lo2].textContent || '').toLowerCase();
-            if (loTxt2 && targetCombo && (loTxt2.indexOf(targetCombo) !== -1 || targetCombo.indexOf(loTxt2) !== -1)) {
-              bestOpt = listboxOpts[lo2];
-              break;
-            }
-          }
-        }
-        if (bestOpt) {
-          await humanTap(bestOpt);
-          filledCount += 1;
-        } else if (el.tagName === 'INPUT' && normalize(el.value || '')) {
-          filledCount += 1;
-        } else if (f.required && !unanswerableReason) {
-          unanswerableReason = 'لم يتطابق خيار القائمة للسؤال: ' + f.label.slice(0, 70);
-        }
-      } else if (f.kind === 'radio') {
+        el.dataset.saiFilled = '1';
+        filledCount += 1;
+        continue;
+      }
+
+      if (f.kind === 'radio') {
         var targetRadio = normalize(ans.value).toLowerCase();
         var radios = Array.prototype.slice.call(el.querySelectorAll('input[type="radio"]'));
         var ariaRadios = radios.length === 0 ? Array.prototype.slice.call(el.querySelectorAll('[role="radio"]')) : [];
@@ -737,6 +828,7 @@ const SHARED_FORM_DOM_HELPERS = `
             chosen.checked = true;
             chosen.dispatchEvent(new Event('change', { bubbles: true }));
           }
+          el.dataset.saiFilled = '1';
           filledCount += 1;
         } else if (ariaRadios.length > 0) {
           var chosenAria = null;
@@ -749,6 +841,7 @@ const SHARED_FORM_DOM_HELPERS = `
           }
           if (chosenAria) {
             await humanTap(chosenAria);
+            el.dataset.saiFilled = '1';
             filledCount += 1;
           } else if (f.required && !unanswerableReason) {
             unanswerableReason = 'لم يتطابق خيار السؤال: ' + f.label.slice(0, 70);
@@ -756,7 +849,10 @@ const SHARED_FORM_DOM_HELPERS = `
         } else if (f.required && !unanswerableReason) {
           unanswerableReason = 'لم يتطابق خيار السؤال: ' + f.label.slice(0, 70);
         }
-      } else if (f.kind === 'checkbox') {
+        continue;
+      }
+
+      if (f.kind === 'checkbox') {
         var isNative = el.tagName === 'INPUT';
         var alreadyChecked = isNative ? el.checked : el.getAttribute('aria-checked') === 'true';
         if (String(ans.value).toLowerCase() === 'true' && !alreadyChecked) {
@@ -765,6 +861,7 @@ const SHARED_FORM_DOM_HELPERS = `
             el.checked = true;
             el.dispatchEvent(new Event('change', { bubbles: true }));
           }
+          el.dataset.saiFilled = '1';
           filledCount += 1;
         }
       }
@@ -1017,6 +1114,7 @@ true;`;
 export function buildProcessCurrentJobScript(options: {
   dryRun: boolean;
   aiFormAgentEnabled: boolean;
+  manualTapToAvoidCaptcha?: boolean;
   excludedKeywords: string[];
   knownTitle?: string;
   knownCompany?: string;
@@ -1024,6 +1122,7 @@ export function buildProcessCurrentJobScript(options: {
 }): string {
   const dryRunLiteral = JSON.stringify(Boolean(options.dryRun));
   const aiEnabledLiteral = JSON.stringify(Boolean(options.aiFormAgentEnabled));
+  const manualTapLiteral = JSON.stringify(options.manualTapToAvoidCaptcha !== false);
   const excludedLiteral = JSON.stringify(options.excludedKeywords);
   const knownTitleLiteral = JSON.stringify(options.knownTitle || '');
   const knownCompanyLiteral = JSON.stringify(options.knownCompany || '');
@@ -1031,6 +1130,7 @@ export function buildProcessCurrentJobScript(options: {
   return `(async function() {
   var DRY_RUN = ${dryRunLiteral};
   var AI_ENABLED = ${aiEnabledLiteral};
+  var MANUAL_TAP = ${manualTapLiteral};
   var EXCLUDED = ${excludedLiteral};
   var KNOWN_TITLE = ${knownTitleLiteral};
   var KNOWN_COMPANY = ${knownCompanyLiteral};
@@ -1170,6 +1270,39 @@ export function buildProcessCurrentJobScript(options: {
     return null;
   }
 
+  function showTapPrompt(el, message) {
+    try { clearTapPrompt(); } catch (e) {}
+    if (el) {
+      try { el.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) {}
+      el.setAttribute('data-sai-prev-outline', el.style.outline || '');
+      el.setAttribute('data-sai-prev-shadow', el.style.boxShadow || '');
+      el.setAttribute('data-sai-highlighted', '1');
+      el.style.outline = '4px solid #10b981';
+      el.style.outlineOffset = '3px';
+      el.style.boxShadow = '0 0 0 8px rgba(16,185,129,0.28)';
+    }
+    var banner = document.createElement('div');
+    banner.id = 'sai-manual-tap-banner';
+    banner.setAttribute('dir', 'rtl');
+    banner.style.cssText = 'position:fixed;bottom:14px;left:12px;right:12px;z-index:2147483647;background:#064e3b;color:#ffffff;padding:12px 14px;border-radius:14px;font-family:-apple-system,sans-serif;font-size:14px;font-weight:700;text-align:center;box-shadow:0 10px 25px rgba(0,0,0,0.35);pointer-events:none;border:2px solid #34d399;';
+    banner.textContent = message;
+    (document.body || document.documentElement).appendChild(banner);
+  }
+
+  function clearTapPrompt() {
+    var banner = document.getElementById('sai-manual-tap-banner');
+    if (banner && banner.parentNode) banner.parentNode.removeChild(banner);
+    var highlighted = deepAll('[data-sai-highlighted="1"]', document);
+    for (var i = 0; i < highlighted.length; i++) {
+      var h = highlighted[i];
+      h.style.outline = h.getAttribute('data-sai-prev-outline') || '';
+      h.style.boxShadow = h.getAttribute('data-sai-prev-shadow') || '';
+      h.removeAttribute('data-sai-highlighted');
+      h.removeAttribute('data-sai-prev-outline');
+      h.removeAttribute('data-sai-prev-shadow');
+    }
+  }
+
   try {
     post({ type: 'SCRIPT_PROGRESS', message: 'جاري فتح تفاصيل الوظيفة وفحص زر التقديم...' });
 
@@ -1181,6 +1314,8 @@ export function buildProcessCurrentJobScript(options: {
       });
       return;
     }
+
+    await warmupHumanBehavior();
 
     var easyApplyBtn = null;
     var externalApplyBtn = null;
@@ -1288,26 +1423,52 @@ export function buildProcessCurrentJobScript(options: {
     }
 
     var pageContextSnapshot = extractPageContext(document.body);
-    post({ type: 'SCRIPT_PROGRESS', message: 'جاري ضغط زر «التقدم السهل»...' });
-    if (!alreadyOpen) {
-      await humanPause(650, 1250);
-      await humanTap(easyApplyBtn);
-    }
+    var container = alreadyOpen || null;
 
-    var container = null;
-    for (var openWait = 0; openWait < 12; openWait++) {
-      await sleep(500);
-      var openSec = detectSecurityIssue();
-      if (openSec) {
-        post({ type: 'SECURITY_STOP', reason: openSec });
-        return;
+    if (!alreadyOpen) {
+      if (MANUAL_TAP) {
+        post({ type: 'SCRIPT_PROGRESS', message: 'اضغط زر «التقدم السهل» المحدد بالأخضر بإصبعك لتجنب الكابتشا...' });
+        showTapPrompt(easyApplyBtn, 'اضغط زر «التقدم السهل» المحدد بالأخضر بإصبعك (لتجنب الكابتشا)');
+        for (var tapWait = 0; tapWait < 150; tapWait++) {
+          await sleep(400);
+          var tapSec = detectSecurityIssue();
+          if (tapSec) {
+            clearTapPrompt();
+            post({ type: 'SECURITY_STOP', reason: tapSec });
+            return;
+          }
+          container = getActiveApplyContainer();
+          if (container) break;
+        }
+        clearTapPrompt();
+      } else {
+        post({ type: 'SCRIPT_PROGRESS', message: 'جاري ضغط زر «التقدم السهل»...' });
+        await humanPause(650, 1250);
+        await humanTap(easyApplyBtn);
+        await sleep(800 + Math.random() * 400);
+        if (detectCaptcha()) {
+          window.ReactNativeWebView.postMessage(JSON.stringify({
+            type: 'CAPTCHA_DETECTED',
+            url: location.href,
+            timestamp: Date.now()
+          }));
+          return;
+        }
+        for (var openWait = 0; openWait < 12; openWait++) {
+          await sleep(500);
+          var openSec = detectSecurityIssue();
+          if (openSec) {
+            post({ type: 'SECURITY_STOP', reason: openSec });
+            return;
+          }
+          container = getActiveApplyContainer();
+          if (container) break;
+        }
       }
-      container = getActiveApplyContainer();
-      if (container) break;
     }
 
     dbg('modal.wait', {
-      found: !!container, path: location.pathname,
+      found: !!container, path: location.pathname, manualTap: MANUAL_TAP,
       dialogs: deepAll('dialog, [role="dialog"]').length,
       interop: !!document.querySelector('#interop-outlet')
     });
@@ -1315,7 +1476,9 @@ export function buildProcessCurrentJobScript(options: {
     if (!container) {
       post({
         type: 'JOB_FAILED',
-        reason: 'تم ضغط «التقدم السهل» ولم تُفتح نافذة النموذج',
+        reason: MANUAL_TAP
+          ? 'انتهى وقت انتظار ضغطتك على زر «التقدم السهل»'
+          : 'تم ضغط «التقدم السهل» ولم تُفتح نافذة النموذج',
         resolvedJobId: resolvedJobId
       });
       return;
@@ -1412,30 +1575,60 @@ export function buildProcessCurrentJobScript(options: {
           return;
         }
 
-        post({ type: 'SCRIPT_PROGRESS', message: 'جاري إرسال الطلب بسيرتك المحفوظة...' });
-        await humanPause(650, 1250);
-        dbg('submit.click');
-        await humanTap(submitBtn);
         var confirmed = false;
-
-        for (var confirmWait = 0; confirmWait < 10; confirmWait++) {
-          await sleep(500);
-          var afterSec = detectSecurityIssue();
-          if (afterSec) {
-            post({ type: 'SECURITY_STOP', reason: afterSec });
+        if (MANUAL_TAP) {
+          post({ type: 'SCRIPT_PROGRESS', message: 'راجع الإجابات ثم اضغط «إرسال الطلب» المحدد بالأخضر بإصبعك...' });
+          showTapPrompt(submitBtn, 'الوكيل أنهى التعبئة — اضغط «إرسال الطلب» بإصبعك الآن');
+          dbg('submit.wait_user_tap');
+          for (var subTapWait = 0; subTapWait < 150; subTapWait++) {
+            await sleep(400);
+            var afterTapSec = detectSecurityIssue();
+            if (afterTapSec) {
+              clearTapPrompt();
+              post({ type: 'SECURITY_STOP', reason: afterTapSec });
+              return;
+            }
+            var bodyAfterTap = cleanLabel(deepText(document.body));
+            if (/تم إرسال طلبك|تم إرسال الطلب|application (was )?sent|application submitted/i.test(bodyAfterTap) || findAppliedMarker()) {
+              confirmed = true;
+              break;
+            }
+          }
+          clearTapPrompt();
+        } else {
+          post({ type: 'SCRIPT_PROGRESS', message: 'جاري إرسال الطلب بسيرتك المحفوظة...' });
+          await humanPause(650, 1250);
+          dbg('submit.click');
+          await humanTap(submitBtn);
+          await sleep(800 + Math.random() * 400);
+          if (detectCaptcha()) {
+            window.ReactNativeWebView.postMessage(JSON.stringify({
+              type: 'CAPTCHA_DETECTED',
+              url: location.href,
+              timestamp: Date.now()
+            }));
             return;
           }
-          var bodyNow = cleanLabel(deepText(document.body));
-          if (/تم إرسال طلبك|تم إرسال الطلب|application (was )?sent|application submitted/i.test(bodyNow) || findAppliedMarker()) {
-            confirmed = true;
-            break;
+
+          for (var confirmWait = 0; confirmWait < 10; confirmWait++) {
+            await sleep(500);
+            var afterSec = detectSecurityIssue();
+            if (afterSec) {
+              post({ type: 'SECURITY_STOP', reason: afterSec });
+              return;
+            }
+            var bodyNow = cleanLabel(deepText(document.body));
+            if (/تم إرسال طلبك|تم إرسال الطلب|application (was )?sent|application submitted/i.test(bodyNow) || findAppliedMarker()) {
+              confirmed = true;
+              break;
+            }
           }
         }
 
         dbg('submit.confirm', { confirmed: confirmed });
         await dismissModalSafely();
         if (!confirmed) {
-          post({ type: 'JOB_MANUAL_REQUIRED', reason: 'ضغطنا إرسال ولم يظهر تأكيد — تحقق من الوظيفة يدوياً', resolvedJobId: resolvedJobId });
+          post({ type: 'JOB_MANUAL_REQUIRED', reason: 'لم يظهر تأكيد الإرسال — تحقق من الوظيفة يدوياً', resolvedJobId: resolvedJobId });
           return;
         }
         post({
@@ -1468,7 +1661,16 @@ export function buildProcessCurrentJobScript(options: {
       var beforeFingerprint = normalize(container.innerText || '').slice(0, 300);
       await humanPause(450, 900);
       await humanTap(nextBtn);
-      await humanPause(1300, 1900);
+      await sleep(800 + Math.random() * 400);
+      if (detectCaptcha()) {
+        window.ReactNativeWebView.postMessage(JSON.stringify({
+          type: 'CAPTCHA_DETECTED',
+          url: location.href,
+          timestamp: Date.now()
+        }));
+        return;
+      }
+      await humanPause(600, 1100);
 
       // If LinkedIn surfaced a validation error on an unlabelled field, let AI try once more!
       var updatedContainer = getActiveApplyContainer();
@@ -1495,7 +1697,16 @@ export function buildProcessCurrentJobScript(options: {
               );
               if (retryNext) {
                 await humanTap(retryNext);
-                await humanPause(1200, 1800);
+                await sleep(800 + Math.random() * 400);
+                if (detectCaptcha()) {
+                  window.ReactNativeWebView.postMessage(JSON.stringify({
+                    type: 'CAPTCHA_DETECTED',
+                    url: location.href,
+                    timestamp: Date.now()
+                  }));
+                  return;
+                }
+                await humanPause(600, 1100);
               }
             }
           }
@@ -1533,6 +1744,7 @@ export function buildProcessCurrentJobScript(options: {
       reason: 'تعذر معالجة النموذج: ' + (err && err.message ? err.message : 'خطأ غير متوقع')
     });
   } finally {
+    try { clearTapPrompt(); } catch (e) {}
     clearInterval(heartbeat);
   }
 })();

@@ -35,12 +35,90 @@ export interface FormAgentResult {
 const DEFAULT_AGENT_ENDPOINT =
   'https://ais-pre-sov66eltiy4v5iw5bgfki3-916905084236.europe-west2.run.app/api/ai/form-agent';
 
-function getAiAgentEndpoint(): string {
-  const fromEnv = process.env.EXPO_PUBLIC_AI_AGENT_URL?.trim();
-  if (fromEnv && /^https:\/\/[a-z0-9.-]+/i.test(fromEnv)) {
-    return fromEnv;
+/**
+ * Accepts either a full endpoint (.../api/ai/form-agent) or just the published base URL
+ * (https://my-app.run.app) and always returns a valid /api/ai/form-agent endpoint.
+ */
+export function normalizeAgentEndpoint(raw?: string): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed || !/^https?:\/\/[a-z0-9.-]+/i.test(trimmed)) {
+    return '';
   }
+  const clean = trimmed.replace(/\/+$/, '');
+  if (/\/api\/ai\/form-agent$/i.test(clean)) {
+    return clean;
+  }
+  return `${clean}/api/ai/form-agent`;
+}
+
+export function getAiAgentEndpoint(settings?: Pick<AppSettings, 'aiAgentUrl'>): string {
+  const fromSettings = normalizeAgentEndpoint(settings?.aiAgentUrl);
+  if (fromSettings) return fromSettings;
+
+  const fromEnv = normalizeAgentEndpoint(process.env.EXPO_PUBLIC_AI_AGENT_URL);
+  if (fromEnv) return fromEnv;
+
   return DEFAULT_AGENT_ENDPOINT;
+}
+
+export async function testAiAgentConnection(
+  customUrl?: string
+): Promise<{ ok: boolean; endpoint: string; message: string }> {
+  const endpoint = getAiAgentEndpoint(
+    customUrl !== undefined ? { aiAgentUrl: customUrl } : undefined
+  );
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify({
+        jobTitle: 'HR Specialist',
+        company: 'Test Company',
+        cvSummary: FIXED_CV_SUMMARY,
+        fields: [
+          {
+            id: 'ping_1',
+            kind: 'text',
+            label: 'Why are you interested in HR roles?',
+            required: true,
+          },
+        ],
+      }),
+    });
+    const contentType = res.headers.get('content-type') || '';
+    const text = await res.text();
+    clearTimeout(timer);
+
+    if (!res.ok || !contentType.includes('json')) {
+      const previewHint = /\/\/ais-(pre|dev)-/.test(endpoint)
+        ? ' (هذا رابط معاينة محمي بكوكيز — انشر التطبيق بـ Publish والصق الرابط العام هنا)'
+        : '';
+      return {
+        ok: false,
+        endpoint,
+        message: `فشل الاتصال (${res.status} ${contentType.split(';')[0] || 'غير JSON'})${previewHint}`,
+      };
+    }
+
+    const parsed = JSON.parse(text) as { answers?: FormQuestionAnswer[] };
+    const answered = Array.isArray(parsed.answers) && parsed.answers.some((a) => a.canAnswer);
+    return {
+      ok: true,
+      endpoint,
+      message: answered
+        ? 'متصل بالوكيل الذكي (Gemini) بنجاح — جاهز للإجابة على أي سؤال مفتوح!'
+        : 'الخادم يستجيب بنجاح (JSON 200 OK).',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      endpoint,
+      message: `تعذر الوصول للخادم: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
 }
 
 function pickMatchingOption(
@@ -149,28 +227,54 @@ export function resolveKnownProfileField(
     }
   }
 
-  // Full name / First / Last name
-  if (/^(full name|your name|الاسم الكامل|الاسم الثلاثي|الاسم)$/i.test(field.label.trim())) {
+  // Full name / First / Last name (handles asterisks, required markers, and Arabic with/without hamza)
+  const cleanNameLbl = lbl
+    .replace(/\((?:required|optional|إلزامي|اختياري)\)/gi, '')
+    .replace(/[*؟?:.,]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const isArabicLabel = /[\u0600-\u06FF]/.test(field.label);
+  const firstVal =
+    settings.firstName.trim() || (isArabicLabel ? 'محمد' : 'Mohammed');
+  const lastVal =
+    settings.lastName.trim() || (isArabicLabel ? 'البهلال' : 'Albahlal');
+
+  if (
+    /^(full name|your name|applicant name|candidate name|name|الاسم الكامل|الاسم الثلاثي|الاسم الرباعي|الاسم بالكامل|الاسم)$/i.test(
+      cleanNameLbl
+    ) &&
+    field.kind === 'text'
+  ) {
     return {
       id: field.id,
       canAnswer: true,
-      value: /[\u0600-\u06FF]/.test(field.label)
-        ? 'محمد موسى البهلال'
-        : 'Mohammed Mousa Albahlal',
+      value: isArabicLabel
+        ? (settings.firstName.trim() && settings.lastName.trim() && /[\u0600-\u06FF]/.test(settings.firstName)
+            ? `${settings.firstName.trim()} ${settings.lastName.trim()}`
+            : 'محمد موسى البهلال')
+        : `${firstVal} ${lastVal}`.trim(),
     };
   }
-  if (/first name|الاسم الأول/.test(lbl)) {
+  if (
+    /(first\s*name|given\s*name|fname|الاسم\s+الأول|الاسم\s+الاول)/i.test(cleanNameLbl) &&
+    field.kind === 'text'
+  ) {
     return {
       id: field.id,
       canAnswer: true,
-      value: /[\u0600-\u06FF]/.test(field.label) ? 'محمد' : 'Mohammed',
+      value: firstVal,
     };
   }
-  if (/last name|family name|اسم العائلة|اللقب/.test(lbl)) {
+  if (
+    /(last\s*name|family\s*name|surname|lname|الاسم\s+الأخير|الاسم\s+الاخير|اسم\s+العائلة|اسم\s+العائله|اللقب)/i.test(
+      cleanNameLbl
+    ) &&
+    field.kind === 'text'
+  ) {
     return {
       id: field.id,
       canAnswer: true,
-      value: /[\u0600-\u06FF]/.test(field.label) ? 'البهلال' : 'Albahlal',
+      value: lastVal,
     };
   }
 
@@ -372,11 +476,16 @@ export async function answerFormQuestionsWithAgent(params: {
     };
   }
 
-  const endpoint = getAiAgentEndpoint();
+  const endpoint = getAiAgentEndpoint(settings);
   const startedAt = Date.now();
-  debugLog('agent', 'POST', { host: endpoint.split('/')[2], fields: remainingForAi.length });
+  debugLog('agent', 'POST', {
+    host: endpoint.split('/')[2],
+    fieldCount: remainingForAi.length,
+    labels: remainingForAi.slice(0, 8).map((f) => f.label.slice(0, 50)),
+    isPreviewUrl: /\/\/ais-(pre|dev)-/.test(endpoint),
+  });
   if (/\/\/ais-(pre|dev)-/.test(endpoint)) {
-    debugLog('agent', 'WARNING: AI Studio preview URL, probably cookie-gated. Set EXPO_PUBLIC_AI_AGENT_URL');
+    debugLog('agent', 'WARNING: AI Studio preview URL, probably cookie-gated. Set aiAgentUrl in Settings or EXPO_PUBLIC_AI_AGENT_URL');
   }
 
   try {
@@ -393,6 +502,8 @@ export async function answerFormQuestionsWithAgent(params: {
         pageContext: (pageContext || '').slice(0, 1800),
         cvSummary: FIXED_CV_SUMMARY,
         userAnswers: {
+          firstName: settings.firstName,
+          lastName: settings.lastName,
           city: settings.city,
           yearsOfExperience: settings.yearsOfExperience,
           expectedSalarySar: settings.expectedSalarySar,
@@ -435,6 +546,17 @@ export async function answerFormQuestionsWithAgent(params: {
           resolvedMap.set(ans.id, ans);
         }
       }
+    }
+
+    const unanswered = fields.filter((f) => {
+      const ans = resolvedMap.get(f.id);
+      return !ans || !ans.canAnswer;
+    });
+    if (unanswered.length > 0) {
+      debugLog('agent', 'unanswered after Gemini', {
+        count: unanswered.length,
+        labels: unanswered.slice(0, 8).map((f) => f.label.slice(0, 60)),
+      });
     }
 
     // Any field still unanswered gets a clean manual_required reason

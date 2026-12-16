@@ -8,6 +8,7 @@ import React, {
 } from 'react';
 import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
 import * as Linking from 'expo-linking';
+import * as Notifications from 'expo-notifications';
 import { useRouter } from 'expo-router';
 import {
   getTodaySummaryStats,
@@ -48,6 +49,14 @@ import {
 const KEEP_AWAKE_TAG = 'sai-batch-runner';
 const MAX_CONSECUTIVE_FAILURES = 3;
 
+function shouldTakeLongBreak(jobsProcessed: number): boolean {
+  return jobsProcessed > 0 && jobsProcessed % (4 + Math.floor(Math.random() * 2)) === 0;
+}
+
+function getLongBreakMs(): number {
+  return (5 + Math.floor(Math.random() * 6)) * 60 * 1000;
+}
+
 export type BatchRunPhase =
   | 'idle'
   | 'searching'
@@ -77,10 +86,12 @@ interface RunContextValue {
   batchTarget: number;
   countdownSeconds: number;
   isFillingManualForm: boolean;
+  pausedForCaptcha: boolean;
   registerWebViewDriver: (driver: WebViewDriver | null) => void;
   handleWebViewMessage: (rawData: string) => void;
   handleWebViewLoadEnd: (url: string) => void;
-  startBatch: () => Promise<void>;
+  startBatch: (isResume?: boolean) => Promise<void>;
+  resumeAfterCaptcha: () => Promise<void>;
   retrySingleJob: (row: ApplicationRow) => Promise<void>;
   openJobManually: (jobUrl: string) => Promise<void>;
   fillCurrentPageWithAi: () => Promise<void>;
@@ -112,8 +123,10 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
   const [batchTarget, setBatchTarget] = useState(DEFAULT_SETTINGS.dailyLimit);
   const [countdownSeconds, setCountdownSeconds] = useState(0);
   const [isFillingManualForm, setIsFillingManualForm] = useState(false);
+  const [pausedForCaptcha, setPausedForCaptcha] = useState(false);
 
   const driverRef = useRef<WebViewDriver | null>(null);
+  const processedInBatchRef = useRef<number>(0);
   const settingsRef = useRef<AppSettings>(DEFAULT_SETTINGS);
   const abortFlagRef = useRef<boolean>(false);
   const runningRef = useRef<boolean>(false);
@@ -189,9 +202,51 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const stopBatch = useCallback((reason?: string) => {
+    abortFlagRef.current = true;
+    runningRef.current = false;
+    // Stop the script inside the page too, otherwise it can still press Submit
+    driverRef.current?.inject('window.__SAI_ABORT__ = true; true;');
+    debugLog('run', 'stop', reason);
+    pendingLoadResolverRef.current = null;
+    pendingMsgResolverRef.current = null;
+    setCountdownSeconds(0);
+    setCurrentJobTitle(null);
+    deactivateKeepAwake(KEEP_AWAKE_TAG);
+    setPhase('idle');
+    if (reason) {
+      setStatusMessage(reason);
+    } else {
+      setStatusMessage('تم إيقاف الدفعة يدوياً.');
+    }
+  }, []);
+
   const handleWebViewMessage = useCallback((rawData: string) => {
     try {
       const msg = JSON.parse(rawData) as ScriptBridgeMessage;
+
+      if (msg && msg.type === 'CAPTCHA_DETECTED') {
+        debugLog('captcha', 'detected — pausing batch', { url: msg.url });
+        setPausedForCaptcha(true);
+        stopBatch('كابتشا — الدفعة متوقفة مؤقتًا');
+        setStatusMessage('تحقق أمني — افتح لنكد إن وحل الكابتشا ثم اضغط «متابعة»');
+
+        try {
+          Notifications.scheduleNotificationAsync({
+            content: {
+              title: 'سعي — تحقق أمني',
+              body: 'حل الكابتشا ثم اضغط «متابعة» في التطبيق',
+              sound: 'default',
+            },
+            trigger: null,
+          }).catch((e) => {
+            debugLog('captcha', 'notification failed', { err: String(e) });
+          });
+        } catch (e) {
+          debugLog('captcha', 'notification failed', { err: String(e) });
+        }
+        return;
+      }
 
       if (msg.type === 'PAGE_PROBE') {
         probeResolverRef.current?.(msg);
@@ -271,7 +326,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
     } catch (error) {
       debugLog('bridge', 'bad message', String(error));
     }
-  }, []);
+  }, [stopBatch]);
 
   const waitForNavigation = useCallback(async (targetUrl: string, expect = '', timeoutMs = 30000) => {
     const driver = driverRef.current;
@@ -376,25 +431,6 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
     setCountdownSeconds(0);
   }, []);
 
-  const stopBatch = useCallback((reason?: string) => {
-    abortFlagRef.current = true;
-    runningRef.current = false;
-    // Stop the script inside the page too, otherwise it can still press Submit
-    driverRef.current?.inject('window.__SAI_ABORT__ = true; true;');
-    debugLog('run', 'stop', reason);
-    pendingLoadResolverRef.current = null;
-    pendingMsgResolverRef.current = null;
-    setCountdownSeconds(0);
-    setCurrentJobTitle(null);
-    deactivateKeepAwake(KEEP_AWAKE_TAG);
-    setPhase('idle');
-    if (reason) {
-      setStatusMessage(reason);
-    } else {
-      setStatusMessage('تم إيقاف الدفعة يدوياً.');
-    }
-  }, []);
-
   /**
    * Opens any HTTPS LinkedIn or external company job link right inside the WebView
    * so the user can also use the 1-tap AI Form Agent on manual/external career portals.
@@ -469,6 +505,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         runId,
         dryRun: currentSettings.dryRunMode,
         aiFormAgentEnabled: currentSettings.aiFormAgentEnabled,
+        manualTapToAvoidCaptcha: currentSettings.manualTapToAvoidCaptcha,
         excludedKeywords,
         knownTitle: job.title,
         knownCompany: job.company,
@@ -479,7 +516,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
     [runInjectedScript, waitForNavigation]
   );
 
-  const startBatch = useCallback(async () => {
+  const startBatch = useCallback(async (isResume?: boolean) => {
     if (runningRef.current) return;
 
     if (sessionState !== 'authenticated') {
@@ -491,14 +528,20 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
     const activeSettings = await loadSettings();
     settingsRef.current = activeSettings;
     setSettings(activeSettings);
-    setBatchTarget(activeSettings.dailyLimit);
+
+    const resuming = isResume === true;
+    if (!resuming) {
+      setProcessedInBatch(0);
+      processedInBatchRef.current = 0;
+      setBatchTarget(activeSettings.dailyLimit);
+    }
+    setPausedForCaptcha(false);
 
     runningRef.current = true;
     abortFlagRef.current = false;
-    setProcessedInBatch(0);
     setCurrentJobTitle(null);
 
-    let batchAppliedOrDry = 0;
+    let batchAppliedOrDry = resuming ? processedInBatchRef.current : 0;
     let batchSkipped = 0;
     let batchFailed = 0;
     let consecutiveFailures = 0;
@@ -613,7 +656,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         }
 
         if (needsHumanDelayBeforeNext) {
-          const delaySec = pickRandomDelaySeconds(30, 90);
+          const delaySec = pickRandomDelaySeconds(45, 120);
           setStatusMessage(
             `انتظار عشوائي قبل الوظيفة التالية (${batchAppliedOrDry}/${activeSettings.dailyLimit})`
           );
@@ -648,6 +691,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
           consecutiveFailures = 0;
           batchAppliedOrDry += 1;
           needsHumanDelayBeforeNext = true;
+          processedInBatchRef.current = batchAppliedOrDry;
           setProcessedInBatch(batchAppliedOrDry);
           await upsertApplicationRecord({
             jobExternalId: finalJobId,
@@ -659,10 +703,21 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
             reason: outcome.reason,
             isDryRun: false,
           });
+          if (
+            batchAppliedOrDry < activeSettings.dailyLimit &&
+            shouldTakeLongBreak(batchAppliedOrDry)
+          ) {
+            const breakMs = getLongBreakMs();
+            setStatusMessage(`استراحة طويلة ${Math.floor(breakMs / 60000)} دقائق`);
+            await waitRandomDelay(Math.floor(breakMs / 1000));
+            if (abortFlagRef.current) break;
+            setStatusMessage('استئناف الدفعة...');
+          }
         } else if (outcome.type === 'JOB_DRY_RUN_OK') {
           consecutiveFailures = 0;
           batchAppliedOrDry += 1;
           needsHumanDelayBeforeNext = true;
+          processedInBatchRef.current = batchAppliedOrDry;
           setProcessedInBatch(batchAppliedOrDry);
           await upsertApplicationRecord({
             jobExternalId: finalJobId,
@@ -674,6 +729,16 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
             reason: outcome.reason,
             isDryRun: true,
           });
+          if (
+            batchAppliedOrDry < activeSettings.dailyLimit &&
+            shouldTakeLongBreak(batchAppliedOrDry)
+          ) {
+            const breakMs = getLongBreakMs();
+            setStatusMessage(`استراحة طويلة ${Math.floor(breakMs / 60000)} دقائق`);
+            await waitRandomDelay(Math.floor(breakMs / 1000));
+            if (abortFlagRef.current) break;
+            setStatusMessage('استئناف الدفعة...');
+          }
         } else if (
           outcome.type === 'JOB_MANUAL_REQUIRED' ||
           outcome.type === 'JOB_EXTERNAL_APPLY'
@@ -756,6 +821,12 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
     waitForNavigation,
     waitRandomDelay,
   ]);
+
+  const resumeAfterCaptcha = useCallback(async () => {
+    setPausedForCaptcha(false);
+    setStatusMessage('متابعة الدفعة بعد حل الكابتشا...');
+    await startBatch(true);
+  }, [startBatch]);
 
   useEffect(() => {
     if (!settingsLoadedRef.current) return;
@@ -866,10 +937,12 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         batchTarget,
         countdownSeconds,
         isFillingManualForm,
+        pausedForCaptcha,
         registerWebViewDriver,
         handleWebViewMessage,
         handleWebViewLoadEnd,
         startBatch,
+        resumeAfterCaptcha,
         retrySingleJob,
         openJobManually,
         fillCurrentPageWithAi,
