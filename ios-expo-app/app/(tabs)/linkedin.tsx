@@ -20,9 +20,25 @@ import { useRunContext } from '@/lib/RunContext';
 
 const INITIAL_WEBVIEW_SOURCE = { uri: LINKEDIN_URLS.login };
 
+const IOS_MOBILE_SAFARI_UA =
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1';
+
+const STEALTH_PRELOAD_SCRIPT = `(function() {
+  try {
+    Object.defineProperty(navigator, 'webdriver', { get: function() { return false; }, configurable: true });
+  } catch (e) {}
+  try {
+    if (!navigator.maxTouchPoints || navigator.maxTouchPoints < 5) {
+      Object.defineProperty(navigator, 'maxTouchPoints', { get: function() { return 5; }, configurable: true });
+    }
+  } catch (e) {}
+})();
+true;`;
+
 /**
  * LinkedIn WebView Screen:
  * - Persists user session natively via iOS WKWebView cookies (never stores passwords).
+ * - Uses authentic iOS Mobile Safari User-Agent & clean pre-load environment.
  * - Exposes a single stable source prop and navigates via injectJavaScript so batch
  *   automation never suffers double-load races.
  * - Provides 1-tap «عبّئ النموذج (AI)» button to fill any manual LinkedIn or external
@@ -31,6 +47,7 @@ const INITIAL_WEBVIEW_SOURCE = { uri: LINKEDIN_URLS.login };
 export default function LinkedInScreen() {
   const { t } = useTranslation();
   const [showLog, setShowLog] = useState(false);
+  const [currentUrl, setCurrentUrl] = useState<string>(LINKEDIN_URLS.login);
   const webViewRef = useRef<WebView | null>(null);
 
   const {
@@ -78,6 +95,7 @@ export default function LinkedInScreen() {
 
   const handleNavigationChange = (navState: WebViewNavigation) => {
     if (!navState.url) return;
+    setCurrentUrl(navState.url);
     if (navState.loading) {
       setSessionState('loading');
       return;
@@ -89,11 +107,22 @@ export default function LinkedInScreen() {
     }
   };
 
+  const isExternalCareerSite =
+    /^https:\/\//i.test(currentUrl) && !isTrustedLinkedInUrl(currentUrl);
+
   return (
     <View style={styles.screen}>
       {/* Compact Arabic Status + Action Toolbar */}
       <View style={styles.topPanel}>
-        <SessionStatusBar state={sessionState} />
+        {isExternalCareerSite ? (
+          <View style={styles.externalSiteBar}>
+            <Text style={styles.externalSiteText}>
+              موقع تقديم خارجي — اضغط «عبّئ النموذج (AI)» ليقرأ الوكيل الحقول ويعبّئها
+            </Text>
+          </View>
+        ) : (
+          <SessionStatusBar state={sessionState} />
+        )}
 
         {(isRunning || isFillingManualForm || Boolean(statusMessage)) && (
           <View style={styles.runningBar}>
@@ -184,6 +213,8 @@ export default function LinkedInScreen() {
         <WebView
           ref={webViewRef}
           source={INITIAL_WEBVIEW_SOURCE}
+          userAgent={IOS_MOBILE_SAFARI_UA}
+          injectedJavaScriptBeforeContentLoaded={STEALTH_PRELOAD_SCRIPT}
           sharedCookiesEnabled={true}
           thirdPartyCookiesEnabled={true}
           domStorageEnabled={true}
@@ -239,6 +270,20 @@ const styles = StyleSheet.create({
     backgroundColor: '#ffffff',
     borderBottomWidth: 1,
     borderBottomColor: '#e2e8f0',
+  },
+  externalSiteBar: {
+    backgroundColor: '#eff6ff',
+    borderWidth: 1,
+    borderColor: '#bfdbfe',
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  externalSiteText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#1d4ed8',
+    textAlign: 'right',
   },
   runningBar: {
     flexDirection: 'row',

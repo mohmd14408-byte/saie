@@ -7,6 +7,7 @@ export type FormFieldKind =
   | 'number'
   | 'textarea'
   | 'select'
+  | 'combobox'
   | 'radio'
   | 'checkbox';
 
@@ -104,6 +105,48 @@ export function resolveKnownProfileField(
       value: '',
       skipReason: 'أضف بريدك الإلكتروني في الإعدادات (إجاباتي الثابتة)',
     };
+  }
+
+  // LinkedIn Profile URL
+  if (
+    /linkedin|لنكد\s*إن|لينكد\s*إن|لينكدإن|رابط\s+حساب/.test(lbl) &&
+    !/github|جيت\s*هب|قيت\s*هب/.test(lbl) &&
+    (field.kind === 'text' || field.kind === 'textarea')
+  ) {
+    if (settings.linkedinUrl.trim()) {
+      return { id: field.id, canAnswer: true, value: settings.linkedinUrl.trim() };
+    }
+    return null;
+  }
+
+  // GitHub Profile / Portfolio URL
+  if (
+    /github|جيت\s*هب|قيت\s*هب|git\s*hub/.test(lbl) &&
+    (field.kind === 'text' || field.kind === 'textarea')
+  ) {
+    if (settings.githubUrl.trim()) {
+      return { id: field.id, canAnswer: true, value: settings.githubUrl.trim() };
+    }
+    return null;
+  }
+
+  // How did you hear about this role? (always LinkedIn when coming from LinkedIn)
+  if (
+    /how did you hear|where did you (?:hear|find|learn)|referral source|source of application|كيف سمعت|من أين عرفت|مصدر التقديم/.test(
+      lbl
+    )
+  ) {
+    if (field.kind === 'select' || field.kind === 'radio' || field.kind === 'combobox') {
+      const matched = pickMatchingOption(opts, [/linkedin|لنكد|لينكد/i, /job board|social media|مواقع التوظيف/i]);
+      if (matched) return { id: field.id, canAnswer: true, value: matched };
+      if (field.kind === 'combobox') {
+        return { id: field.id, canAnswer: true, value: 'LinkedIn' };
+      }
+      return null;
+    }
+    if (field.kind === 'text') {
+      return { id: field.id, canAnswer: true, value: 'LinkedIn' };
+    }
   }
 
   // Full name / First / Last name
@@ -305,10 +348,11 @@ export function resolveKnownProfileField(
 export async function answerFormQuestionsWithAgent(params: {
   jobTitle: string;
   company: string;
+  pageContext?: string;
   fields: FormQuestionField[];
   settings: AppSettings;
 }): Promise<FormAgentResult> {
-  const { jobTitle, company, fields, settings } = params;
+  const { jobTitle, company, pageContext, fields, settings } = params;
   const resolvedMap = new Map<string, FormQuestionAnswer>();
   const remainingForAi: FormQuestionField[] = [];
 
@@ -346,6 +390,7 @@ export async function answerFormQuestionsWithAgent(params: {
       body: JSON.stringify({
         jobTitle,
         company,
+        pageContext: (pageContext || '').slice(0, 1800),
         cvSummary: FIXED_CV_SUMMARY,
         userAnswers: {
           city: settings.city,
@@ -356,6 +401,9 @@ export async function answerFormQuestionsWithAgent(params: {
           englishLevel: settings.englishLevel,
           phone: settings.phone,
           email: settings.email,
+          linkedinUrl: settings.linkedinUrl,
+          githubUrl: settings.githubUrl,
+          extraNotes: settings.extraNotes,
           willingToRelocate: settings.willingToRelocate,
         },
         fields: remainingForAi,

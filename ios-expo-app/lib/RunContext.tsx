@@ -227,6 +227,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         answerFormQuestionsWithAgent({
           jobTitle: msg.jobTitle,
           company: msg.company,
+          pageContext: msg.pageContext,
           fields: msg.fields,
           settings: settingsRef.current,
         })
@@ -235,19 +236,22 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
               source: result.source,
               canAnswer: result.answers.filter((a) => a.canAnswer).length,
               total: result.answers.length,
+              error: result.errorNote || undefined,
             });
             if (result.errorNote) {
               setStatusMessage(result.errorNote);
             }
             const payloadJs = `window.__SAI_RESOLVE_FORM_ANSWERS__ && window.__SAI_RESOLVE_FORM_ANSWERS__(${JSON.stringify(
               msg.requestId
-            )}, ${JSON.stringify(result.answers)}); true;`;
+            )}, ${JSON.stringify(result.answers)}, ${JSON.stringify(
+              result.errorNote || ''
+            )}); true;`;
             driverRef.current?.inject(payloadJs);
           })
           .catch(() => {
             const payloadJs = `window.__SAI_RESOLVE_FORM_ANSWERS__ && window.__SAI_RESOLVE_FORM_ANSWERS__(${JSON.stringify(
               msg.requestId
-            )}, []); true;`;
+            )}, [], ${JSON.stringify('تعذر الاتصال بالوكيل الذكي مؤقتاً')}); true;`;
             driverRef.current?.inject(payloadJs);
           });
         return;

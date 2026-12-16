@@ -44,6 +44,7 @@ export type ScriptBridgeMessage =
       requestId: string;
       jobTitle: string;
       company: string;
+      pageContext?: string;
       fields: FormQuestionField[];
     }
   | {
@@ -142,6 +143,11 @@ const SHARED_FORM_DOM_HELPERS = `
     });
   }
 
+  function humanPause(minMs, maxMs) {
+    var span = Math.max(10, (maxMs || minMs + 200) - minMs);
+    return sleep(minMs + Math.floor(Math.random() * span));
+  }
+
   function normalize(str) {
     return String(str || '').replace(/\\s+/g, ' ').trim();
   }
@@ -174,6 +180,11 @@ const SHARED_FORM_DOM_HELPERS = `
     return text;
   }
 
+  function extractPageContext(root) {
+    var raw = normalize(deepText(root || document.body));
+    return raw.slice(0, 1600);
+  }
+
   // Removes bidi marks, tashkeel and tatweel that break Arabic regex matching
   function cleanLabel(str) {
     return normalize(String(str || '').replace(/[\\u200e\\u200f\\u202a-\\u202e\\u2066-\\u2069\\u064b-\\u065f\\u0640]/g, ''));
@@ -189,22 +200,163 @@ const SHARED_FORM_DOM_HELPERS = `
     return rect.width > 0 && rect.height > 0;
   }
 
+  /**
+   * Realistic single-finger iOS Safari tap simulation.
+   * Smoothly scrolls element into view, computes natural jittered coordinates inside the
+   * visible hit box, resolves the true hit target via elementFromPoint, and dispatches ONE
+   * complete pointer -> touch -> hold (55-125ms) -> pointerup/touchend -> mouse -> click cascade.
+   * Never double-clicks.
+   */
+  async function humanTap(el) {
+    if (!el) return;
+    try {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
+    } catch (e) {
+      try { el.scrollIntoView(true); } catch (e2) {}
+    }
+    await humanPause(240, 460);
+
+    var rect = el.getBoundingClientRect();
+    var jitterX = (Math.random() - 0.5) * Math.min(rect.width * 0.3, 18);
+    var jitterY = (Math.random() - 0.5) * Math.min(rect.height * 0.3, 12);
+    var cx = Math.max(2, Math.min(window.innerWidth - 2, rect.left + rect.width / 2 + jitterX));
+    var cy = Math.max(2, Math.min(window.innerHeight - 2, rect.top + rect.height / 2 + jitterY));
+    var sx = cx + (window.screenX || 0);
+    var sy = cy + (window.screenY || 0) + 88;
+
+    var hit = el;
+    try {
+      var topEl = document.elementFromPoint(cx, cy);
+      if (topEl && (topEl === el || el.contains(topEl))) {
+        hit = topEl;
+      }
+    } catch (e) {}
+
+    var pOpts = {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      view: window,
+      clientX: cx,
+      clientY: cy,
+      screenX: sx,
+      screenY: sy,
+      pointerId: 1,
+      pointerType: 'touch',
+      isPrimary: true,
+      width: 14,
+      height: 14,
+      pressure: 0.5,
+      button: 0,
+      buttons: 1
+    };
+
+    try { hit.dispatchEvent(new PointerEvent('pointerover', pOpts)); } catch (e) {}
+    try { hit.dispatchEvent(new PointerEvent('pointerenter', Object.assign({}, pOpts, { bubbles: false }))); } catch (e) {}
+    try { hit.dispatchEvent(new PointerEvent('pointerdown', pOpts)); } catch (e) {}
+
+    var touchObj = null;
+    try {
+      if (typeof Touch === 'function' && typeof TouchEvent === 'function') {
+        touchObj = new Touch({
+          identifier: Date.now() % 100000,
+          target: hit,
+          clientX: cx,
+          clientY: cy,
+          pageX: cx + window.scrollX,
+          pageY: cy + window.scrollY,
+          screenX: sx,
+          screenY: sy,
+          radiusX: 11,
+          radiusY: 11,
+          rotationAngle: 0,
+          force: 0.6
+        });
+        hit.dispatchEvent(new TouchEvent('touchstart', {
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+          view: window,
+          touches: [touchObj],
+          targetTouches: [touchObj],
+          changedTouches: [touchObj]
+        }));
+      }
+    } catch (e) {}
+
+    await humanPause(55, 125);
+
+    try { hit.dispatchEvent(new PointerEvent('pointerup', Object.assign({}, pOpts, { pressure: 0, buttons: 0 }))); } catch (e) {}
+    try {
+      if (touchObj && typeof TouchEvent === 'function') {
+        hit.dispatchEvent(new TouchEvent('touchend', {
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+          view: window,
+          touches: [],
+          targetTouches: [],
+          changedTouches: [touchObj]
+        }));
+      }
+    } catch (e) {}
+
+    var mOpts = {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      view: window,
+      detail: 1,
+      clientX: cx,
+      clientY: cy,
+      screenX: sx,
+      screenY: sy,
+      button: 0,
+      buttons: 1
+    };
+    try { hit.dispatchEvent(new MouseEvent('mousedown', mOpts)); } catch (e) {}
+    try { el.focus && el.focus({ preventScroll: true }); } catch (e) {}
+    try { hit.dispatchEvent(new MouseEvent('mouseup', Object.assign({}, mOpts, { buttons: 0 }))); } catch (e) {}
+    // Dispatch ONE single click event with realistic coordinates (never followed by a second el.click())
+    var beforeHref = location.href;
+    var notCancelled = true;
+    try {
+      notCancelled = hit.dispatchEvent(new MouseEvent('click', Object.assign({}, mOpts, { buttons: 0 })));
+    } catch (e) {
+      try { el.click(); } catch (e2) {}
+      return;
+    }
+    var anchorEl = el.tagName === 'A' ? el : (el.closest ? el.closest('a[href]') : null);
+    if (notCancelled && anchorEl && anchorEl.href && /^https?:/i.test(anchorEl.href) && anchorEl.href !== beforeHref) {
+      await humanPause(120, 220);
+      if (location.href === beforeHref && !document.querySelector('dialog[open], [role="dialog"], [aria-modal="true"]')) {
+        try { window.location.assign(anchorEl.href); } catch (e) {}
+      }
+    }
+  }
+
   function labelForControl(container, el) {
     var aria = normalize(el.getAttribute('aria-label') || '');
     if (aria && aria.length >= 2) return aria;
     var labelledBy = el.getAttribute('aria-labelledby');
     if (labelledBy) {
       var rootNode = el.getRootNode();
-      var refEl = rootNode.getElementById ? rootNode.getElementById(labelledBy) : null;
-      if (refEl) {
-        var refTxt = normalize(refEl.innerText || refEl.textContent || '');
-        if (refTxt) return refTxt.slice(0, 260);
+      var parts = labelledBy.split(/\\s+/);
+      var combined = [];
+      for (var p = 0; p < parts.length; p++) {
+        var refEl = rootNode.getElementById ? rootNode.getElementById(parts[p]) : document.getElementById(parts[p]);
+        if (refEl) {
+          var refTxt = normalize(refEl.innerText || refEl.textContent || '');
+          if (refTxt) combined.push(refTxt);
+        }
       }
+      if (combined.length) return combined.join(' ').slice(0, 260);
     }
     var id = el.getAttribute('id');
     if (id) {
       try {
-        var lbl = container.querySelector('label[for="' + id.replace(/"/g, '\\\\"') + '"]');
+        var lbl = container.querySelector('label[for="' + id.replace(/"/g, '\\\\"') + '"]') ||
+          document.querySelector('label[for="' + id.replace(/"/g, '\\\\"') + '"]');
         if (lbl) {
           var lblTxt = normalize(lbl.innerText || lbl.textContent || '');
           if (lblTxt) return lblTxt.slice(0, 260);
@@ -216,14 +368,22 @@ const SHARED_FORM_DOM_HELPERS = `
       var pTxt = normalize(parentLbl.innerText || parentLbl.textContent || '');
       if (pTxt) return pTxt.slice(0, 260);
     }
-    var placeholder = normalize(el.getAttribute('placeholder') || '');
-    var parentGroup = el.closest('fieldset, .fb-dash-form-element, div');
-    if (parentGroup) {
-      var heading = parentGroup.querySelector('legend, label, h3, h4, span');
-      if (heading && heading !== el) {
-        var hTxt = normalize(heading.innerText || heading.textContent || '');
-        if (hTxt && hTxt.length >= 2) return hTxt.slice(0, 260);
+    if (el.previousElementSibling) {
+      var prevTag = (el.previousElementSibling.tagName || '').toLowerCase();
+      if (prevTag === 'label' || prevTag === 'span' || prevTag === 'p' || prevTag === 'div') {
+        var prevTxt = normalize(el.previousElementSibling.innerText || el.previousElementSibling.textContent || '');
+        if (prevTxt && prevTxt.length >= 2 && prevTxt.length <= 140) return prevTxt;
       }
+    }
+    var placeholder = normalize(el.getAttribute('placeholder') || '');
+    var cur = el.parentElement;
+    for (var depth = 0; depth < 3 && cur && cur !== container && cur !== document.body; depth++) {
+      var heading = cur.querySelector('legend, label, h3, h4, [class*="label" i]');
+      if (heading && heading !== el && !heading.contains(el)) {
+        var hTxt = normalize(heading.innerText || heading.textContent || '');
+        if (hTxt && hTxt.length >= 2 && hTxt.length <= 220) return hTxt.slice(0, 260);
+      }
+      cur = cur.parentElement;
     }
     return placeholder.slice(0, 200);
   }
@@ -249,9 +409,26 @@ const SHARED_FORM_DOM_HELPERS = `
     } catch (e) {
       el.value = value;
     }
-    el.dispatchEvent(new Event('input', { bubbles: true }));
+    try {
+      el.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: value }));
+    } catch (e) {
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    }
     el.dispatchEvent(new Event('change', { bubbles: true }));
-    el.dispatchEvent(new Event('blur', { bubbles: true }));
+  }
+
+  async function humanFillInput(el, value) {
+    try { el.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) {}
+    await humanPause(90, 170);
+    try { el.focus({ preventScroll: true }); } catch (e) { try { el.focus(); } catch (e2) {} }
+    await humanPause(60, 130);
+    var lastChar = value.slice(-1) || 'a';
+    try { el.dispatchEvent(new KeyboardEvent('keydown', { key: lastChar, bubbles: true })); } catch (e) {}
+    try { el.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: value })); } catch (e) {}
+    setNativeInputValue(el, value);
+    try { el.dispatchEvent(new KeyboardEvent('keyup', { key: lastChar, bubbles: true })); } catch (e) {}
+    await humanPause(70, 140);
+    try { el.dispatchEvent(new Event('blur', { bubbles: true })); } catch (e) {}
   }
 
   function scanUnansweredFields(container, includeOptionalText) {
@@ -263,13 +440,16 @@ const SHARED_FORM_DOM_HELPERS = `
       return 'sai_f_' + counter;
     }
 
-    // 1. Text / number / email / tel / textarea inputs
-    var inputs = Array.prototype.slice.call(
-      container.querySelectorAll('input:not([type="hidden"]):not([type="file"]):not([type="search"]):not([type="radio"]):not([type="checkbox"]):not([type="submit"]):not([type="button"]), textarea')
+    // 1. Text / number / email / tel / url / textarea inputs
+    var inputs = deepAll(
+      'input:not([type="hidden"]):not([type="file"]):not([type="search"]):not([type="radio"]):not([type="checkbox"]):not([type="submit"]):not([type="button"]), textarea',
+      container
     );
     for (var i = 0; i < inputs.length; i++) {
       var inp = inputs[i];
       if (!isVisible(inp) || inp.disabled || inp.readOnly) continue;
+      // Skip inputs that act as ARIA comboboxes — handled in section 2b
+      if (inp.getAttribute('role') === 'combobox') continue;
       var val = normalize(inp.value || '');
       if (val) continue;
       var lbl = labelForControl(container, inp);
@@ -286,8 +466,8 @@ const SHARED_FORM_DOM_HELPERS = `
       fields.push({ id: fid, kind: kind, label: lbl, required: req });
     }
 
-    // 2. Select dropdowns still on empty/placeholder
-    var selects = Array.prototype.slice.call(container.querySelectorAll('select'));
+    // 2. Native <select> dropdowns still on empty/placeholder
+    var selects = deepAll('select', container);
     for (var j = 0; j < selects.length; j++) {
       var sel = selects[j];
       if (!isVisible(sel) || sel.disabled) continue;
@@ -313,19 +493,45 @@ const SHARED_FORM_DOM_HELPERS = `
         id: sfid,
         kind: 'select',
         label: selLbl,
-        required: true,
+        required: isControlRequired(sel, selLbl) || true,
         options: options.slice(0, 25)
       });
     }
 
-    // 3. Radio groups without a selected choice
-    var groups = Array.prototype.slice.call(container.querySelectorAll('fieldset, [role="radiogroup"]'));
+    // 2b. Custom ARIA Comboboxes / React-Select / ATS listboxes (Greenhouse, Personio, Workday, LinkedIn)
+    var combos = deepAll('[role="combobox"], button[aria-haspopup="listbox"]', container);
+    for (var cbIdx = 0; cbIdx < combos.length; cbIdx++) {
+      var combo = combos[cbIdx];
+      if (!isVisible(combo) || combo.disabled || combo.getAttribute('aria-disabled') === 'true') continue;
+      if (combo.getAttribute('data-sai-field-id')) continue;
+      var comboVal = normalize(combo.value || combo.innerText || '');
+      var comboPlaceholder = !comboVal || /^(select an option|select|please select|choose|اختر|اختيار|--)/i.test(comboVal);
+      if (!comboPlaceholder) continue;
+      var comboLbl = labelForControl(container, combo);
+      if (!comboLbl) continue;
+      var comboReq = isControlRequired(combo, comboLbl);
+      if (!comboReq && !includeOptionalText) continue;
+
+      var cfid2 = nextId();
+      combo.setAttribute('data-sai-field-id', cfid2);
+      fields.push({
+        id: cfid2,
+        kind: 'combobox',
+        label: comboLbl,
+        required: comboReq
+      });
+    }
+
+    // 3. Radio groups (native <input type="radio"> AND custom [role="radio"])
+    var groups = deepAll('fieldset, [role="radiogroup"]', container);
     for (var k = 0; k < groups.length; k++) {
       var grp = groups[k];
       if (!isVisible(grp)) continue;
       var radios = Array.prototype.slice.call(grp.querySelectorAll('input[type="radio"]'));
-      if (radios.length === 0) continue;
+      var ariaRadios = radios.length === 0 ? Array.prototype.slice.call(grp.querySelectorAll('[role="radio"]')) : [];
+      if (radios.length === 0 && ariaRadios.length === 0) continue;
       if (radios.some(function(r) { return r.checked; })) continue;
+      if (ariaRadios.some(function(r) { return r.getAttribute('aria-checked') === 'true'; })) continue;
 
       var legendEl = grp.querySelector('legend, h3, h4, span');
       var qLabel = legendEl ? normalize(legendEl.innerText || legendEl.textContent || '') : '';
@@ -336,6 +542,11 @@ const SHARED_FORM_DOM_HELPERS = `
         var rad = radios[rIdx];
         var rLbl = labelForControl(grp, rad) || normalize(rad.value || '');
         if (rLbl) radioOptions.push(rLbl);
+      }
+      for (var arIdx = 0; arIdx < ariaRadios.length; arIdx++) {
+        var arad = ariaRadios[arIdx];
+        var arLbl = normalize(arad.innerText || arad.getAttribute('aria-label') || '');
+        if (arLbl) radioOptions.push(arLbl);
       }
       if (radioOptions.length === 0) continue;
 
@@ -351,10 +562,12 @@ const SHARED_FORM_DOM_HELPERS = `
     }
 
     // 4. Required unchecked checkboxes (skips optional "Follow company")
-    var checkboxes = Array.prototype.slice.call(container.querySelectorAll('input[type="checkbox"]'));
+    var checkboxes = deepAll('input[type="checkbox"], [role="checkbox"]', container);
     for (var c = 0; c < checkboxes.length; c++) {
       var cb = checkboxes[c];
-      if (!(isVisible(cb) || isVisible(cb.closest('label') || cb.parentElement)) || cb.disabled || cb.checked) continue;
+      var isNativeCb = cb.tagName === 'INPUT';
+      var isChecked = isNativeCb ? cb.checked : cb.getAttribute('aria-checked') === 'true';
+      if (!(isVisible(cb) || isVisible(cb.closest('label') || cb.parentElement)) || cb.disabled || isChecked) continue;
       var cbLbl = labelForControl(container, cb);
       var cbReq = isControlRequired(cb, cbLbl);
       if (!cbReq) continue;
@@ -372,25 +585,25 @@ const SHARED_FORM_DOM_HELPERS = `
     return fields.slice(0, 20);
   }
 
-  function requestAnswersFromNativeAgent(jobTitle, company, fields) {
+  function requestAnswersFromNativeAgent(jobTitle, company, fields, pageContext) {
     return new Promise(function(resolve) {
       var reqId = 'req_' + Date.now() + '_' + Math.floor(Math.random() * 10000);
       window.__SAI_PENDING_AGENT__ = window.__SAI_PENDING_AGENT__ || {};
       var timer = setTimeout(function() {
         delete window.__SAI_PENDING_AGENT__[reqId];
-        resolve([]);
-      dbg('agent.timeout', { requestId: reqId });
+        dbg('agent.timeout', { requestId: reqId });
+        resolve({ answers: [], errorNote: 'انتهت مهلة استجابة الوكيل الذكي' });
       }, 40000);
 
-      window.__SAI_PENDING_AGENT__[reqId] = function(answers) {
+      window.__SAI_PENDING_AGENT__[reqId] = function(answers, errorNote) {
         clearTimeout(timer);
         delete window.__SAI_PENDING_AGENT__[reqId];
-        resolve(Array.isArray(answers) ? answers : []);
+        resolve({ answers: Array.isArray(answers) ? answers : [], errorNote: errorNote || '' });
       };
 
-      window.__SAI_RESOLVE_FORM_ANSWERS__ = function(id, answers) {
+      window.__SAI_RESOLVE_FORM_ANSWERS__ = function(id, answers, errorNote) {
         var fn = window.__SAI_PENDING_AGENT__ && window.__SAI_PENDING_AGENT__[id];
-        if (fn) fn(answers);
+        if (fn) fn(answers, errorNote);
       };
 
       post({
@@ -398,12 +611,13 @@ const SHARED_FORM_DOM_HELPERS = `
         requestId: reqId,
         jobTitle: jobTitle,
         company: company,
+        pageContext: pageContext || '',
         fields: fields
       });
     });
   }
 
-  function applyAnswersToContainer(container, fields, answers) {
+  async function applyAnswersToContainer(container, fields, answers) {
     var answerMap = {};
     for (var i = 0; i < answers.length; i++) {
       if (answers[i] && answers[i].id) {
@@ -424,7 +638,7 @@ const SHARED_FORM_DOM_HELPERS = `
         continue;
       }
 
-      var el = container.querySelector('[data-sai-field-id="' + f.id + '"]');
+      var el = deepAll('[data-sai-field-id="' + f.id + '"]', container)[0];
       if (!el) continue;
 
       if (f.kind === 'text' || f.kind === 'number' || f.kind === 'textarea') {
@@ -432,8 +646,7 @@ const SHARED_FORM_DOM_HELPERS = `
           ? (String(ans.value || '').replace(/[^\\d.]/g, '') || String(ans.value || ''))
           : String(ans.value || '');
         if (!cleanVal) continue;
-        try { el.focus(); } catch (e) {}
-        setNativeInputValue(el, cleanVal);
+        await humanFillInput(el, cleanVal);
         filledCount += 1;
       } else if (f.kind === 'select') {
         var targetLower = normalize(ans.value).toLowerCase();
@@ -459,6 +672,38 @@ const SHARED_FORM_DOM_HELPERS = `
           el.selectedIndex = matchedIdx;
           el.dispatchEvent(new Event('input', { bubbles: true }));
           el.dispatchEvent(new Event('change', { bubbles: true }));
+          await humanPause(120, 220);
+          filledCount += 1;
+        } else if (f.required && !unanswerableReason) {
+          unanswerableReason = 'لم يتطابق خيار القائمة للسؤال: ' + f.label.slice(0, 70);
+        }
+      } else if (f.kind === 'combobox') {
+        var targetCombo = normalize(ans.value).toLowerCase();
+        await humanTap(el);
+        await humanPause(300, 500);
+        if (el.tagName === 'INPUT') {
+          await humanFillInput(el, String(ans.value || ''));
+          await humanPause(300, 500);
+        }
+        var listboxOpts = deepAll('[role="option"], [role="listbox"] li', document).filter(isVisible);
+        var bestOpt = null;
+        for (var lo = 0; lo < listboxOpts.length; lo++) {
+          var loTxt = normalize(listboxOpts[lo].innerText || listboxOpts[lo].textContent || '').toLowerCase();
+          if (loTxt === targetCombo) { bestOpt = listboxOpts[lo]; break; }
+        }
+        if (!bestOpt) {
+          for (var lo2 = 0; lo2 < listboxOpts.length; lo2++) {
+            var loTxt2 = normalize(listboxOpts[lo2].innerText || listboxOpts[lo2].textContent || '').toLowerCase();
+            if (loTxt2 && targetCombo && (loTxt2.indexOf(targetCombo) !== -1 || targetCombo.indexOf(loTxt2) !== -1)) {
+              bestOpt = listboxOpts[lo2];
+              break;
+            }
+          }
+        }
+        if (bestOpt) {
+          await humanTap(bestOpt);
+          filledCount += 1;
+        } else if (el.tagName === 'INPUT' && normalize(el.value || '')) {
           filledCount += 1;
         } else if (f.required && !unanswerableReason) {
           unanswerableReason = 'لم يتطابق خيار القائمة للسؤال: ' + f.label.slice(0, 70);
@@ -466,6 +711,7 @@ const SHARED_FORM_DOM_HELPERS = `
       } else if (f.kind === 'radio') {
         var targetRadio = normalize(ans.value).toLowerCase();
         var radios = Array.prototype.slice.call(el.querySelectorAll('input[type="radio"]'));
+        var ariaRadios = radios.length === 0 ? Array.prototype.slice.call(el.querySelectorAll('[role="radio"]')) : [];
         var chosen = null;
         for (var r = 0; r < radios.length; r++) {
           var rLabel = labelForControl(el, radios[r]).toLowerCase();
@@ -486,21 +732,36 @@ const SHARED_FORM_DOM_HELPERS = `
         }
         if (chosen) {
           var assocLabel = chosen.id ? el.querySelector('label[for="' + chosen.id.replace(/"/g, '\\\\"') + '"]') : chosen.closest('label');
-          if (assocLabel) {
-            assocLabel.click();
-          } else {
-            chosen.click();
+          await humanTap(assocLabel || chosen);
+          if (!chosen.checked) {
+            chosen.checked = true;
+            chosen.dispatchEvent(new Event('change', { bubbles: true }));
           }
-          chosen.checked = true;
-          chosen.dispatchEvent(new Event('change', { bubbles: true }));
           filledCount += 1;
+        } else if (ariaRadios.length > 0) {
+          var chosenAria = null;
+          for (var ar = 0; ar < ariaRadios.length; ar++) {
+            var arTxt = normalize(ariaRadios[ar].innerText || ariaRadios[ar].getAttribute('aria-label') || '').toLowerCase();
+            if (arTxt === targetRadio || (arTxt && targetRadio && (arTxt.indexOf(targetRadio) !== -1 || targetRadio.indexOf(arTxt) !== -1))) {
+              chosenAria = ariaRadios[ar];
+              break;
+            }
+          }
+          if (chosenAria) {
+            await humanTap(chosenAria);
+            filledCount += 1;
+          } else if (f.required && !unanswerableReason) {
+            unanswerableReason = 'لم يتطابق خيار السؤال: ' + f.label.slice(0, 70);
+          }
         } else if (f.required && !unanswerableReason) {
           unanswerableReason = 'لم يتطابق خيار السؤال: ' + f.label.slice(0, 70);
         }
       } else if (f.kind === 'checkbox') {
-        if (String(ans.value).toLowerCase() === 'true' && !el.checked) {
-          el.click();
-          if (!el.checked) {
+        var isNative = el.tagName === 'INPUT';
+        var alreadyChecked = isNative ? el.checked : el.getAttribute('aria-checked') === 'true';
+        if (String(ans.value).toLowerCase() === 'true' && !alreadyChecked) {
+          await humanTap(el.closest('label') || el);
+          if (isNative && !el.checked) {
             el.checked = true;
             el.dispatchEvent(new Event('change', { bubbles: true }));
           }
@@ -843,24 +1104,17 @@ export function buildProcessCurrentJobScript(options: {
     return findActionElement(document, /easy apply|التقدم السهل|التقديم السهل|تقدم سهل|تقديم سهل/i, true);
   }
 
-  function clickSafely(el) {
-    if (!el) return;
-    try { el.scrollIntoView({ behavior: 'instant', block: 'center' }); } catch (e) {}
-    try { el.focus && el.focus(); } catch (e) {}
-    try { el.click(); } catch (e) {}
-  }
-
   async function dismissModalSafely() {
     var closeBtn = findActionElement(document, /^(dismiss|close|done|إغلاق|اغلاق|تم)$/i, false) ||
       findActionElement(document, /dismiss|close modal|إغلاق|اغلاق/i, false);
     if (closeBtn) {
-      clickSafely(closeBtn);
-      await sleep(700);
+      await humanTap(closeBtn);
+      await humanPause(550, 850);
       var discardBtn = findActionElement(document, /^(discard|تجاهل|حذف المسودة|حذف)$/i, false) ||
         findActionElement(document, /discard|تجاهل/i, false);
       if (discardBtn) {
-        clickSafely(discardBtn);
-        await sleep(500);
+        await humanTap(discardBtn);
+        await humanPause(400, 650);
       }
     }
   }
@@ -1033,8 +1287,12 @@ export function buildProcessCurrentJobScript(options: {
       return;
     }
 
+    var pageContextSnapshot = extractPageContext(document.body);
     post({ type: 'SCRIPT_PROGRESS', message: 'جاري ضغط زر «التقدم السهل»...' });
-    if (!alreadyOpen) clickSafely(easyApplyBtn);
+    if (!alreadyOpen) {
+      await humanPause(650, 1250);
+      await humanTap(easyApplyBtn);
+    }
 
     var container = null;
     for (var openWait = 0; openWait < 12; openWait++) {
@@ -1113,15 +1371,16 @@ export function buildProcessCurrentJobScript(options: {
           message: 'الوكيل الذكي يقرأ ' + unansweredFields.length + ' أسئلة ويجهّز الإجابات من سيرتك...'
         });
 
-        var agentAnswers = await requestAnswersFromNativeAgent(
+        var agentResp = await requestAnswersFromNativeAgent(
           headingTitle || KNOWN_TITLE,
           KNOWN_COMPANY,
-          unansweredFields
+          unansweredFields,
+          pageContextSnapshot
         );
 
-        var appliedRes = applyAnswersToContainer(container, unansweredFields, agentAnswers);
+        var appliedRes = await applyAnswersToContainer(container, unansweredFields, agentResp.answers);
         aiAnswersUsedCount += appliedRes.filledCount;
-        await sleep(600);
+        await humanPause(450, 800);
 
         if (appliedRes.unanswerableReason) {
           await dismissModalSafely();
@@ -1154,8 +1413,9 @@ export function buildProcessCurrentJobScript(options: {
         }
 
         post({ type: 'SCRIPT_PROGRESS', message: 'جاري إرسال الطلب بسيرتك المحفوظة...' });
+        await humanPause(650, 1250);
         dbg('submit.click');
-        clickSafely(submitBtn);
+        await humanTap(submitBtn);
         var confirmed = false;
 
         for (var confirmWait = 0; confirmWait < 10; confirmWait++) {
@@ -1206,8 +1466,9 @@ export function buildProcessCurrentJobScript(options: {
 
       post({ type: 'SCRIPT_PROGRESS', message: 'الخطوة ' + step + ': جاري الانتقال للتالي / المراجعة...' });
       var beforeFingerprint = normalize(container.innerText || '').slice(0, 300);
-      clickSafely(nextBtn);
-      await sleep(1600);
+      await humanPause(450, 900);
+      await humanTap(nextBtn);
+      await humanPause(1300, 1900);
 
       // If LinkedIn surfaced a validation error on an unlabelled field, let AI try once more!
       var updatedContainer = getActiveApplyContainer();
@@ -1217,14 +1478,15 @@ export function buildProcessCurrentJobScript(options: {
           var retryFields = scanUnansweredFields(updatedContainer, true);
           if (retryFields.length > 0) {
             post({ type: 'SCRIPT_PROGRESS', message: 'الوكيل الذكي يكمّل الحقول المتبقية...' });
-            var retryAnswers = await requestAnswersFromNativeAgent(
+            var retryResp = await requestAnswersFromNativeAgent(
               headingTitle || KNOWN_TITLE,
               KNOWN_COMPANY,
-              retryFields
+              retryFields,
+              pageContextSnapshot
             );
-            var retryApplied = applyAnswersToContainer(updatedContainer, retryFields, retryAnswers);
+            var retryApplied = await applyAnswersToContainer(updatedContainer, retryFields, retryResp.answers);
             aiAnswersUsedCount += retryApplied.filledCount;
-            await sleep(600);
+            await humanPause(450, 800);
             if (!retryApplied.unanswerableReason && retryApplied.filledCount > 0) {
               var retryNext = findActionElement(
                 updatedContainer,
@@ -1232,8 +1494,8 @@ export function buildProcessCurrentJobScript(options: {
                 false
               );
               if (retryNext) {
-                clickSafely(retryNext);
-                await sleep(1500);
+                await humanTap(retryNext);
+                await humanPause(1200, 1800);
               }
             }
           }
@@ -1316,17 +1578,19 @@ export function buildFillCurrentPageFormScript(): string {
       message: 'الوكيل الذكي يقرأ ' + fields.length + ' حقول في النموذج الحالي...'
     });
 
-    var answers = await requestAnswersFromNativeAgent(pageTitle, window.location.hostname || '', fields);
-    var res = applyAnswersToContainer(root, fields, answers);
+    var pageContext = extractPageContext(document.body);
+    var agentResp = await requestAnswersFromNativeAgent(pageTitle, window.location.hostname || '', fields, pageContext);
+    var res = await applyAnswersToContainer(root, fields, agentResp.answers);
     var skipped = Math.max(0, fields.length - res.filledCount);
+    var agentNote = agentResp.errorNote ? (' — ' + agentResp.errorNote) : '';
 
     post({
       type: 'PAGE_FORM_FILLED',
       filledCount: res.filledCount,
       skippedCount: skipped,
       summary: res.filledCount > 0
-        ? ('عبّأ الوكيل الذكي ' + res.filledCount + ' حقول بنجاح' + (skipped > 0 ? (' (وبقي ' + skipped + ' تحتاج مراجعتك)') : ' — راجع النموذج واضغط إرسال!'))
-        : (res.unanswerableReason || 'لم يتمكن الوكيل من تعبئة هذه الحقول تلقائياً.')
+        ? ('عبّأ الوكيل الذكي ' + res.filledCount + ' حقول بنجاح' + (skipped > 0 ? (' (وبقي ' + skipped + ' تحتاج مراجعتك)') : ' — راجع النموذج واضغط إرسال!') + agentNote)
+        : ((res.unanswerableReason || 'لم يتمكن الوكيل من تعبئة هذه الحقول تلقائياً.') + agentNote)
     });
   } catch (err) {
     post({

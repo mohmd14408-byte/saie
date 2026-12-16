@@ -23,6 +23,9 @@ export const settingsSchema = z.object({
   englishLevel: z.string(),
   phone: z.string(),
   email: z.string(),
+  linkedinUrl: z.string(),
+  githubUrl: z.string(),
+  extraNotes: z.string(),
   willingToRelocate: z.boolean(),
 });
 
@@ -44,6 +47,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   englishLevel: 'جيد جداً',
   phone: '',
   email: '',
+  linkedinUrl: '',
+  githubUrl: '',
+  extraNotes: '',
   willingToRelocate: true,
 };
 

@@ -283,6 +283,65 @@ export default function SettingsScreen() {
           />
         </View>
 
+        <View style={styles.field}>
+          <Text style={styles.label}>رابط حساب لنكد إن (LinkedIn URL)</Text>
+          <Controller
+            control={control}
+            name="linkedinUrl"
+            render={({ field: { onChange, value } }) => (
+              <TextInput
+                style={styles.input}
+                value={value}
+                onChangeText={onChange}
+                keyboardType="url"
+                autoCapitalize="none"
+                autoCorrect={false}
+                placeholder="https://www.linkedin.com/in/your-profile"
+                textAlign="right"
+              />
+            )}
+          />
+        </View>
+
+        <View style={styles.field}>
+          <Text style={styles.label}>رابط GitHub أو معرض الأعمال (اختياري)</Text>
+          <Controller
+            control={control}
+            name="githubUrl"
+            render={({ field: { onChange, value } }) => (
+              <TextInput
+                style={styles.input}
+                value={value}
+                onChangeText={onChange}
+                keyboardType="url"
+                autoCapitalize="none"
+                autoCorrect={false}
+                placeholder="https://github.com/username"
+                textAlign="right"
+              />
+            )}
+          />
+        </View>
+
+        <View style={styles.field}>
+          <Text style={styles.label}>معلومات ومهارات إضافية للوكيل الذكي (اختياري)</Text>
+          <Controller
+            control={control}
+            name="extraNotes"
+            render={({ field: { onChange, value } }) => (
+              <TextInput
+                style={[styles.input, styles.multilineInput]}
+                value={value}
+                onChangeText={onChange}
+                placeholder="أي دورات، مشاريع، أدوات، أو نقاط قوة إضافية تريد أن يعتمد عليها الوكيل الذكي عند الإجابة على الأسئلة المفتوحة..."
+                multiline
+                textAlign="right"
+                textAlignVertical="top"
+              />
+            )}
+          />
+        </View>
+
         <View style={styles.switchRow}>
           <Controller
             control={control}

@@ -336,6 +336,77 @@ describe('apply script, AI Form Agent & settings helpers', () => {
     expect(ambiguousSalary).toBeNull();
   });
 
+  it('fills LinkedIn URL, GitHub URL, and referral source when configured, and leaves blank URLs to agent/user', () => {
+    const withLinks = {
+      ...DEFAULT_SETTINGS,
+      linkedinUrl: 'https://www.linkedin.com/in/mohammed-albahlal',
+      githubUrl: 'https://github.com/mohammed-hr',
+    };
+
+    expect(
+      resolveKnownProfileField(
+        { id: 'li1', kind: 'text', label: 'LinkedIn', required: false },
+        withLinks
+      )
+    ).toEqual({
+      id: 'li1',
+      canAnswer: true,
+      value: 'https://www.linkedin.com/in/mohammed-albahlal',
+    });
+
+    expect(
+      resolveKnownProfileField(
+        { id: 'gh1', kind: 'text', label: 'GitHub', required: false },
+        withLinks
+      )
+    ).toEqual({
+      id: 'gh1',
+      canAnswer: true,
+      value: 'https://github.com/mohammed-hr',
+    });
+
+    expect(
+      resolveKnownProfileField(
+        { id: 'li_empty', kind: 'text', label: 'LinkedIn', required: false },
+        DEFAULT_SETTINGS
+      )
+    ).toBeNull();
+
+    expect(
+      resolveKnownProfileField(
+        {
+          id: 'src1',
+          kind: 'select',
+          label: 'How did you hear about this position?',
+          required: true,
+          options: ['Company Website', 'LinkedIn', 'Referral'],
+        },
+        withLinks
+      )
+    ).toEqual({
+      id: 'src1',
+      canAnswer: true,
+      value: 'LinkedIn',
+    });
+  });
+
+  it('uses humanTap single-click touch cascade, pageContext, and combobox handling in injected scripts', () => {
+    const processJs = buildProcessCurrentJobScript({
+      runId: 'run_human_1',
+      dryRun: true,
+      aiFormAgentEnabled: true,
+      excludedKeywords: [],
+    });
+    const fillJs = buildFillCurrentPageFormScript();
+
+    expect(processJs).toContain('async function humanTap');
+    expect(processJs).toContain('extractPageContext');
+    expect(processJs).toContain("kind: 'combobox'");
+    expect(processJs).not.toContain('clickSafely');
+    expect(fillJs).toContain('async function humanTap');
+    expect(fillJs).toContain('extractPageContext');
+  });
+
   it('keeps random delay strictly between 30 and 90 seconds', () => {
     for (let i = 0; i < 30; i++) {
       const sec = pickRandomDelaySeconds(30, 90);
@@ -348,6 +419,9 @@ describe('apply script, AI Form Agent & settings helpers', () => {
     expect(DEFAULT_SETTINGS.dryRunMode).toBe(true);
     expect(DEFAULT_SETTINGS.aiFormAgentEnabled).toBe(true);
     expect(DEFAULT_SETTINGS.dailyLimit).toBe(12);
+    expect(DEFAULT_SETTINGS.linkedinUrl).toBe('');
+    expect(DEFAULT_SETTINGS.githubUrl).toBe('');
+    expect(DEFAULT_SETTINGS.extraNotes).toBe('');
     expect(settingsSchema.safeParse(DEFAULT_SETTINGS).success).toBe(true);
     expect(parseExcludedKeywords('تمهير، Intern, Senior')).toEqual([
       'تمهير',
