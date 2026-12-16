@@ -12,6 +12,7 @@ import {
   buildLinkedInEasyApplySearchUrl,
   buildPageProbeScript,
   buildProcessCurrentJobScript,
+  cleanJobTitle,
   pickRandomDelaySeconds,
 } from '@/lib/linkedinApplyScript';
 import {
@@ -64,7 +65,28 @@ describe('apply script, AI Form Agent & settings helpers', () => {
     expect(allUrl).not.toContain('f_AL=true');
   });
 
-  it('generates syntactically valid injected WebView scripts including AI Form Agent bridge', () => {
+  it('cleans verified badges and duplicated text from job titles', () => {
+    expect(
+      cleanJobTitle(
+        'Human Resources Manager (وظيفة تم التحقق منها) Human Resources Manager'
+      )
+    ).toBe('Human Resources Manager');
+    expect(cleanJobTitle('HR ManagerHR Manager')).toBe('HR Manager');
+    expect(
+      cleanJobTitle(
+        'People Operations Specialist – KSAPeople Operations Specialist – KSA'
+      )
+    ).toBe('People Operations Specialist – KSA');
+    expect(
+      cleanJobTitle('مدير موارد بشرية (وظيفة تم التحقق منها) مدير موارد بشرية')
+    ).toBe('مدير موارد بشرية');
+    expect(cleanJobTitle('HR Coordinator (وظيفة تم التحقق منها)')).toBe(
+      'HR Coordinator'
+    );
+    expect(cleanJobTitle('HR Coordinator')).toBe('HR Coordinator');
+  });
+
+  it('generates syntactically valid injected WebView scripts with /jobs/view/ guard and Easy Apply checked before applied marker', () => {
     const extractJs = buildExtractJobsScript('الرياض');
     const clickJs = buildClickCardIndexScript(0);
     const probeJs = buildPageProbeScript('nav_1', '123456');
@@ -85,22 +107,20 @@ describe('apply script, AI Form Agent & settings helpers', () => {
     expect(() => new Function(fillPageJs)).not.toThrow();
     expect(processJs).toContain('FORM_QUESTIONS_REQUEST');
     expect(processJs).toContain('التقدم السهل');
+    expect(processJs).toContain("indexOf('/jobs/view/') === -1");
     expect(fillPageJs).toContain('PAGE_FORM_FILLED');
+
+    // Detection loop must check findEasyApply() BEFORE findAppliedMarker()
+    const loopStart = processJs.indexOf('for (var w = 0; w < 18; w++)');
+    const loopSlice = processJs.slice(loopStart, loopStart + 1200);
+    const easyIdx = loopSlice.indexOf('findEasyApply()');
+    const appliedIdx = loopSlice.indexOf('findAppliedMarker()');
+    expect(easyIdx).toBeGreaterThan(-1);
+    expect(appliedIdx).toBeGreaterThan(-1);
+    expect(easyIdx).toBeLessThan(appliedIdx);
   });
 
   it('resolves known factual profile questions safely and blocks sensitive ID fields', () => {
-    const yearsAns = resolveKnownProfileField(
-      {
-        id: 'f1',
-        kind: 'number',
-        label: 'How many years of HR experience do you have?',
-        required: true,
-      },
-      DEFAULT_SETTINGS
-    );
-    expect(yearsAns?.canAnswer).toBe(true);
-    expect(yearsAns?.value).toBe('2');
-
     const idAns = resolveKnownProfileField(
       {
         id: 'f2',
@@ -122,6 +142,198 @@ describe('apply script, AI Form Agent & settings helpers', () => {
       DEFAULT_SETTINGS
     );
     expect(openEnded).toBeNull();
+  });
+
+  it('uses yearsOfExperience only for total general experience and never guesses for a named skill, tool, or field', () => {
+    const totalEn = resolveKnownProfileField(
+      {
+        id: 'exp1',
+        kind: 'number',
+        label: 'How many years of total work experience do you have?',
+        required: true,
+      },
+      DEFAULT_SETTINGS
+    );
+    expect(totalEn).toEqual({ id: 'exp1', canAnswer: true, value: '2' });
+
+    const totalAr = resolveKnownProfileField(
+      {
+        id: 'exp2',
+        kind: 'number',
+        label: 'إجمالي سنوات الخبرة العملية؟',
+        required: true,
+      },
+      DEFAULT_SETTINGS
+    );
+    expect(totalAr).toEqual({ id: 'exp2', canAnswer: true, value: '2' });
+
+    const skillSap = resolveKnownProfileField(
+      {
+        id: 'exp3',
+        kind: 'number',
+        label: 'How many years of work experience do you have with SAP?',
+        required: true,
+      },
+      DEFAULT_SETTINGS
+    );
+    expect(skillSap).toBeNull();
+
+    const fieldHr = resolveKnownProfileField(
+      {
+        id: 'exp4',
+        kind: 'number',
+        label: 'How many years of HR experience do you have?',
+        required: true,
+      },
+      DEFAULT_SETTINGS
+    );
+    expect(fieldHr).toBeNull();
+
+    const toolExcelAr = resolveKnownProfileField(
+      {
+        id: 'exp5',
+        kind: 'number',
+        label: 'كم سنة خبرة لديك في برنامج Excel؟',
+        required: true,
+      },
+      DEFAULT_SETTINGS
+    );
+    expect(toolExcelAr).toBeNull();
+  });
+
+  it('answers degree questions locally only for Bachelor’s and never for Master’s, PhD, or diploma', () => {
+    const bachelorYesNo = resolveKnownProfileField(
+      {
+        id: 'deg1',
+        kind: 'radio',
+        label: "Have you completed the following level of education: Bachelor's Degree?",
+        required: true,
+        options: ['Yes', 'No'],
+      },
+      DEFAULT_SETTINGS
+    );
+    expect(bachelorYesNo).toEqual({ id: 'deg1', canAnswer: true, value: 'Yes' });
+
+    const bachelorAr = resolveKnownProfileField(
+      {
+        id: 'deg2',
+        kind: 'radio',
+        label: 'هل تحمل درجة البكالوريوس؟',
+        required: true,
+        options: ['نعم', 'لا'],
+      },
+      DEFAULT_SETTINGS
+    );
+    expect(bachelorAr).toEqual({ id: 'deg2', canAnswer: true, value: 'نعم' });
+
+    const degreeSelect = resolveKnownProfileField(
+      {
+        id: 'deg3',
+        kind: 'select',
+        label: 'Highest Degree',
+        required: true,
+        options: ['Diploma', "Bachelor's Degree", "Master's Degree"],
+      },
+      DEFAULT_SETTINGS
+    );
+    expect(degreeSelect).toEqual({
+      id: 'deg3',
+      canAnswer: true,
+      value: "Bachelor's Degree",
+    });
+
+    const masterQ = resolveKnownProfileField(
+      {
+        id: 'deg4',
+        kind: 'radio',
+        label: "Have you completed the following level of education: Master's Degree?",
+        required: true,
+        options: ['Yes', 'No'],
+      },
+      DEFAULT_SETTINGS
+    );
+    expect(masterQ).toBeNull();
+
+    const phdQ = resolveKnownProfileField(
+      {
+        id: 'deg5',
+        kind: 'radio',
+        label: 'Do you hold a PhD or Doctorate degree?',
+        required: true,
+        options: ['Yes', 'No'],
+      },
+      DEFAULT_SETTINGS
+    );
+    expect(phdQ).toBeNull();
+
+    const diplomaQ = resolveKnownProfileField(
+      {
+        id: 'deg6',
+        kind: 'radio',
+        label: 'هل تحمل شهادة دبلوم في الموارد البشرية؟',
+        required: true,
+        options: ['نعم', 'لا'],
+      },
+      DEFAULT_SETTINGS
+    );
+    expect(diplomaQ).toBeNull();
+  });
+
+  it('uses expectedSalarySar only for expected salary and never for current salary', () => {
+    const expectedEn = resolveKnownProfileField(
+      {
+        id: 'sal1',
+        kind: 'number',
+        label: 'What is your expected salary (SAR)?',
+        required: true,
+      },
+      DEFAULT_SETTINGS
+    );
+    expect(expectedEn).toEqual({ id: 'sal1', canAnswer: true, value: '7000' });
+
+    const expectedAr = resolveKnownProfileField(
+      {
+        id: 'sal2',
+        kind: 'text',
+        label: 'الراتب المتوقع',
+        required: true,
+      },
+      DEFAULT_SETTINGS
+    );
+    expect(expectedAr).toEqual({ id: 'sal2', canAnswer: true, value: '7000' });
+
+    const currentEn = resolveKnownProfileField(
+      {
+        id: 'sal3',
+        kind: 'number',
+        label: 'What is your current salary?',
+        required: true,
+      },
+      DEFAULT_SETTINGS
+    );
+    expect(currentEn).toBeNull();
+
+    const currentAr = resolveKnownProfileField(
+      {
+        id: 'sal4',
+        kind: 'number',
+        label: 'الراتب الحالي',
+        required: true,
+      },
+      DEFAULT_SETTINGS
+    );
+    expect(currentAr).toBeNull();
+
+    const ambiguousSalary = resolveKnownProfileField(
+      {
+        id: 'sal5',
+        kind: 'number',
+        label: 'Salary',
+        required: true,
+      },
+      DEFAULT_SETTINGS
+    );
+    expect(ambiguousSalary).toBeNull();
   });
 
   it('keeps random delay strictly between 30 and 90 seconds', () => {

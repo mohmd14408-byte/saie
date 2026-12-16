@@ -1,5 +1,5 @@
 import * as Sentry from '@sentry/react-native';
-import { and, desc, eq, gte } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/expo-sqlite';
 import { openDatabaseSync } from 'expo-sqlite';
 import * as schema from './schema';
@@ -101,7 +101,8 @@ export async function hasRecordedJobForMode(
     .where(
       and(
         eq(applications.jobExternalId, jobExternalId),
-        eq(applications.isDryRun, isDryRun)
+        eq(applications.isDryRun, isDryRun),
+        inArray(applications.status, ['applied', 'dry_run', 'manual_required'])
       )
     )
     .limit(1);

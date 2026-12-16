@@ -96,6 +96,35 @@ export function pickRandomDelaySeconds(minSec = 30, maxSec = 90): number {
 }
 
 /**
+ * Cleans LinkedIn job card titles by stripping verification badges such as
+ * "(وظيفة تم التحقق منها)" and removing adjacent duplicated title text
+ * (e.g. "HR ManagerHR Manager" or "HR Manager (وظيفة تم التحقق منها) HR Manager").
+ */
+export function cleanJobTitle(raw: string): string {
+  let s = String(raw || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!s) return '';
+
+  s = s
+    .replace(
+      /\(\s*(?:وظيفة تم التحقق منها|تم التحقق منها|verified job|with verification)\s*\)/gi,
+      ' '
+    )
+    .replace(/وظيفة تم التحقق منها/g, ' ')
+    .replace(/\b(?:verified job|with verification)\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const dupMatch = s.match(/^(.{3,}?)\s*\1$/i);
+  if (dupMatch) {
+    s = dupMatch[1].trim();
+  }
+
+  return s;
+}
+
+/**
  * Shared DOM helpers stringified into both Easy Apply and Manual Page AI Form Filler scripts.
  */
 const SHARED_FORM_DOM_HELPERS = `
@@ -533,6 +562,22 @@ export function buildExtractJobsScript(fallbackCity: string): string {
       || /التقدم السهل|التقديم السهل|easy apply|مراجعة المتقدمين|actively reviewing|منذ\\s+\\d|ago$/i.test(line);
   }
 
+  function cleanJobTitle(raw) {
+    var s = normalize(raw);
+    if (!s) return '';
+    s = s
+      .replace(/\\(\\s*(?:وظيفة تم التحقق منها|تم التحقق منها|verified job|with verification)\\s*\\)/gi, ' ')
+      .replace(/وظيفة تم التحقق منها/g, ' ')
+      .replace(/\\b(?:verified job|with verification)\\b/gi, ' ')
+      .replace(/\\s+/g, ' ')
+      .trim();
+    var dupMatch = s.match(/^(.{3,}?)\\s*\\1$/i);
+    if (dupMatch) {
+      s = dupMatch[1].trim();
+    }
+    return s;
+  }
+
   function parseCardDetails(container, fallbackTitle, fallbackCity) {
     var rawText = (container && container.innerText) || '';
     var alreadyApplied = /تم التقدم|تم التقديم|\\bapplied\\b/i.test(rawText);
@@ -543,9 +588,9 @@ export function buildExtractJobsScript(fallbackCity: string): string {
 
     var meaningful = lines.filter(function(l) { return !isNoiseLine(l); });
 
-    var title = normalize(fallbackTitle);
+    var title = cleanJobTitle(fallbackTitle);
     if ((!title || title.length < 3 || isNoiseLine(title)) && meaningful.length >= 1) {
-      title = meaningful[0];
+      title = cleanJobTitle(meaningful[0]);
     }
     if (!title || title.length < 2) {
       title = 'وظيفة على لنكد إن';
@@ -553,7 +598,8 @@ export function buildExtractJobsScript(fallbackCity: string): string {
 
     var company = 'شركة على لنكد إن';
     for (var i = 0; i < meaningful.length; i++) {
-      if (meaningful[i] !== title && meaningful[i].length <= 80) {
+      var cleanedLine = cleanJobTitle(meaningful[i]);
+      if (cleanedLine && cleanedLine !== title && cleanedLine.length <= 80) {
         company = meaningful[i];
         break;
       }
@@ -562,7 +608,8 @@ export function buildExtractJobsScript(fallbackCity: string): string {
     var city = fallbackCity;
     for (var j = 0; j < meaningful.length; j++) {
       var candidate = meaningful[j];
-      if (candidate !== title && candidate !== company && candidate.length <= 70) {
+      var cleanedCandidate = cleanJobTitle(candidate);
+      if (cleanedCandidate && cleanedCandidate !== title && candidate !== company && candidate.length <= 70) {
         city = candidate;
         break;
       }
@@ -835,9 +882,18 @@ export function buildProcessCurrentJobScript(options: {
   }
 
   function findAppliedMarker() {
+    if ((location.pathname || '').indexOf('/jobs/view/') === -1) return false;
     return deepAll('span, p, div, h2, h3').some(function(el) {
       if (el.children.length > 3 || !isVisible(el)) return false;
-      if (el.closest('[componentkey^="job-card-component-ref-"], [data-job-id], li')) return false;
+      if (el.closest('[componentkey^="job-card-component-ref-"], [data-job-id], [data-occludable-job-id], li, [role="listitem"], aside, [class*="similar" i], [class*="related" i], [aria-label*="similar" i], [aria-label*="مشابهة"]')) return false;
+      var section = el.closest('section, ul');
+      if (section) {
+        var sectionHeading = section.querySelector('h2, h3');
+        var secTxt = cleanLabel((sectionHeading && sectionHeading.textContent) || section.getAttribute('aria-label') || '');
+        if (/similar|people also viewed|more jobs|jobs you may|وظائف مشابهة|شاهد الأشخاص|المزيد من الوظائف|قد تعجبك/i.test(secTxt)) {
+          return false;
+        }
+      }
       var t = cleanLabel(el.textContent || '');
       return t.length < 60 && /^(تم التقدم|تم التقديم|تقدمت لهذه الوظيفة|applied( \\d|$| on)|application (submitted|sent))/i.test(t);
     });
@@ -863,6 +919,15 @@ export function buildProcessCurrentJobScript(options: {
   try {
     post({ type: 'SCRIPT_PROGRESS', message: 'جاري فتح تفاصيل الوظيفة وفحص زر التقديم...' });
 
+    if ((location.pathname || '').indexOf('/jobs/view/') === -1) {
+      post({
+        type: 'JOB_FAILED',
+        reason: 'الصفحة المفتوحة ليست صفحة الوظيفة: ' + (location.pathname || '/'),
+        resolvedJobId: currentJobIdFromUrl()
+      });
+      return;
+    }
+
     var easyApplyBtn = null;
     var externalApplyBtn = null;
     var alreadyAppliedHit = false;
@@ -874,15 +939,24 @@ export function buildProcessCurrentJobScript(options: {
         return;
       }
 
-      if (findAppliedMarker()) {
-        alreadyAppliedHit = true;
-        break;
+      if ((location.pathname || '').indexOf('/jobs/view/') === -1) {
+        post({
+          type: 'JOB_FAILED',
+          reason: 'الصفحة المفتوحة ليست صفحة الوظيفة: ' + (location.pathname || '/'),
+          resolvedJobId: currentJobIdFromUrl()
+        });
+        return;
       }
 
       if (getActiveApplyContainer()) break; // modal already open (resumed run)
 
       easyApplyBtn = findEasyApply();
       if (easyApplyBtn) break;
+
+      if (findAppliedMarker()) {
+        alreadyAppliedHit = true;
+        break;
+      }
 
       externalApplyBtn = findActionElement(
         document,
@@ -899,6 +973,15 @@ export function buildProcessCurrentJobScript(options: {
     }
 
     var resolvedJobId = currentJobIdFromUrl();
+    if ((location.pathname || '').indexOf('/jobs/view/') === -1) {
+      post({
+        type: 'JOB_FAILED',
+        reason: 'الصفحة المفتوحة ليست صفحة الوظيفة: ' + (location.pathname || '/'),
+        resolvedJobId: resolvedJobId
+      });
+      return;
+    }
+
     var alreadyOpen = getActiveApplyContainer();
     dbg('process.detect', {
       easyApply: !!easyApplyBtn, external: !!externalApplyBtn, applied: alreadyAppliedHit, modalOpen: !!alreadyOpen,

@@ -131,12 +131,24 @@ export function resolveKnownProfileField(
     };
   }
 
-  // Years of experience (numeric or text)
-  if (
-    /how many years|years of.*experience|سنوات الخبرة|كم سنة خبرة|عدد سنوات/.test(
-      lbl
-    )
-  ) {
+  // Years of experience — ONLY for total/general experience; never guess for a named skill, tool, or field
+  const normalizedExpLabel = lbl
+    .replace(/\((?:required|optional|in years|بالسنوات|اختياري|إلزامي)\)/gi, ' ')
+    .replace(/[?*؟:.,،()[\]]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const isGeneralTotalExperience =
+    /^(?:how many\s+)?(?:total\s+|overall\s+|general\s+)?years?\s+of\s+(?:(?:total|overall|general|work|professional)\s+){0,2}experience(?:\s+do\s+you\s+have)?$/i.test(
+      normalizedExpLabel
+    ) ||
+    /^(?:total|overall|general)\s+(?:work\s+|professional\s+)?experience(?:\s+in\s+years)?$/i.test(
+      normalizedExpLabel
+    ) ||
+    /^(?:كم\s+)?(?:إجمالي\s+|اجمالي\s+|عدد\s+)?(?:سنوات|سنة|سنين)\s+(?:ال)?خبرة(?:\s+(?:العملية|المهنية|الكلية|العامة|الإجمالية|الاجمالية))?(?:\s+(?:لديك|عندك))?$/.test(
+      normalizedExpLabel
+    );
+
+  if (isGeneralTotalExperience) {
     const yrs = settings.yearsOfExperience.replace(/[^\d]/g, '') || '2';
     if (field.kind === 'select' || field.kind === 'radio') {
       const matched = pickMatchingOption(opts, [
@@ -149,8 +161,17 @@ export function resolveKnownProfileField(
     return { id: field.id, canAnswer: true, value: yrs };
   }
 
-  // Expected salary
-  if (/salary|الراتب|المرتب|compensation|pay/.test(lbl)) {
+  // Expected salary — ONLY for expected/desired salary, NEVER current/previous salary
+  const isCurrentOrPastSalary =
+    /current|present|previous|last|existing|الحالي|الحالية|السابق|السابقة|الأخير/.test(
+      lbl
+    );
+  const isExpectedSalary =
+    /salary|الراتب|المرتب|compensation|pay/.test(lbl) &&
+    /expected|expectation|desired|target|asking|required|المتوقع|المتوقعة|المطلوب|المطلوبة|المرغوب|توقعات/.test(
+      lbl
+    );
+  if (isExpectedSalary && !isCurrentOrPastSalary) {
     const sal = settings.expectedSalarySar.replace(/[^\d]/g, '') || '7000';
     if (field.kind === 'number' || field.kind === 'text') {
       return { id: field.id, canAnswer: true, value: sal };
@@ -220,13 +241,24 @@ export function resolveKnownProfileField(
     }
   }
 
-  // Bachelor's degree / HR degree
-  if (/bachelor|degree|بكالوريوس|مؤهل علمي|شهادة جامعية/.test(lbl)) {
-    if (field.kind === 'select' || field.kind === 'radio') {
-      const matched = pickMatchingOption(opts, [
-        /yes|نعم|bachelor|بكالوريوس/i,
-      ]);
-      if (matched) return { id: field.id, canAnswer: true, value: matched };
+  // Degree questions — ONLY for Bachelor's; never answer locally for Master's, PhD, or diploma
+  const mentionsNonBachelorDegree =
+    /master|mba|phd|ph\.d|doctorate|doctoral|diploma|ماجستير|دكتوراه|دبلوم/.test(
+      lbl
+    );
+  if (!mentionsNonBachelorDegree) {
+    if (/bachelor|بكالوريوس/.test(lbl)) {
+      if (field.kind === 'select' || field.kind === 'radio') {
+        const matched = pickMatchingOption(opts, [
+          /^yes\b|^نعم(\s|$|،)|bachelor|بكالوريوس/i,
+        ]);
+        if (matched) return { id: field.id, canAnswer: true, value: matched };
+      }
+    } else if (/degree|education|مؤهل علمي|شهادة جامعية|الدرجة العلمية/.test(lbl)) {
+      if (field.kind === 'select' || field.kind === 'radio') {
+        const matched = pickMatchingOption(opts, [/bachelor|بكالوريوس/i]);
+        if (matched) return { id: field.id, canAnswer: true, value: matched };
+      }
     }
   }
 

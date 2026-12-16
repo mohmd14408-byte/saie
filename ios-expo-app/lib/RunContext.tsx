@@ -437,8 +437,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
   const processJobItem = useCallback(
     async (
       job: DiscoveredJob,
-      currentSettings: AppSettings,
-      searchUrlForFallback?: string
+      currentSettings: AppSettings
     ): Promise<ScriptBridgeMessage> => {
       setCurrentJobTitle(`${job.title} — ${job.company}`);
       setPhase('processing');
@@ -448,15 +447,8 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         return { type: 'JOB_FAILED', reason: 'لم يتم العثور على رابط مباشر للوظيفة' };
       }
       setStatusMessage('جاري الانتقال لصفحة الوظيفة...');
-      // Prefer the search-results pane: the bare /jobs/view/ page may show an inert Easy Apply button
       const id = job.jobExternalId;
-      let arrived = '';
-      if (searchUrlForFallback && /^\d+$/.test(id)) {
-        arrived = await waitForNavigation(`${searchUrlForFallback.replace('/jobs/search/', '/jobs/search-results/')}&currentJobId=${id}`, id, 15000);
-      }
-      if (!arrived) {
-        arrived = await waitForNavigation(job.jobUrl, /^\d+$/.test(id) ? id : '');
-      }
+      const arrived = await waitForNavigation(job.jobUrl, /^\d+$/.test(id) ? id : '');
       if (!arrived) {
         return { type: 'JOB_FAILED', reason: 'لم تكتمل صفحة الوظيفة — راجع سجل التشخيص' };
       }
@@ -625,11 +617,8 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
           if (abortFlagRef.current) break;
         }
 
-        const outcome = await processJobItem(
-          job,
-          activeSettings,
-          searchUrl
-        );
+        const outcome = await processJobItem(job, activeSettings);
+        if (abortFlagRef.current) break;
 
         const finalJobId =
           ('resolvedJobId' in outcome && outcome.resolvedJobId) ||
