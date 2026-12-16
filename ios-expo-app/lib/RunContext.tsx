@@ -568,7 +568,10 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
       if (abortFlagRef.current) return;
 
       const extractResult = await runInjectedScript(
-        buildExtractJobsScript(activeSettings.city),
+        buildExtractJobsScript(
+          activeSettings.city,
+          !activeSettings.includeExternalJobs
+        ),
         35000
       );
 

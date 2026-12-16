@@ -111,6 +111,8 @@ describe('apply script, AI Form Agent & settings helpers', () => {
     expect(processJs).toContain('FORM_QUESTIONS_REQUEST');
     expect(processJs).toContain('التقدم السهل');
     expect(processJs).toContain("indexOf('/jobs/view/') === -1");
+    expect(processJs).toContain('/offsite|external/i.test(href)');
+    expect(extractJs).toContain('EASY_APPLY_ONLY');
     expect(fillPageJs).toContain('PAGE_FORM_FILLED');
 
     // Detection loop must check findEasyApply() BEFORE findAppliedMarker()
@@ -518,6 +520,8 @@ describe('captcha detection, human-like tap, and field scanning', () => {
       excludedKeywords: [],
     });
     expect(js).toContain('function detectCaptcha()');
+    expect(js).toContain('isVisibleCaptchaElement');
+    expect(js).toContain('rect.width < 100 || rect.height < 100');
     expect(js).toContain("type: 'CAPTCHA_DETECTED'");
     expect(js).toContain('recaptcha');
     expect(js).toContain('hcaptcha');

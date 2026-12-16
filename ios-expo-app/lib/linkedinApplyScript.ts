@@ -201,13 +201,46 @@ const SHARED_FORM_DOM_HELPERS = `
     return rect.width > 0 && rect.height > 0;
   }
 
+  function isVisibleCaptchaElement(el) {
+    if (!el || !isVisible(el)) return false;
+    var rect = el.getBoundingClientRect();
+    // Ignore hidden, 0x0, 1x1 tracking/telemetry iframes and tiny invisible reCAPTCHA badges
+    if (rect.width < 100 || rect.height < 100) return false;
+    var vw = window.innerWidth || 430;
+    var vh = window.innerHeight || 932;
+    if (rect.bottom <= 0 || rect.right <= 0 || rect.top >= vh || rect.left >= vw) return false;
+    return true;
+  }
+
   function detectCaptcha() {
-    return !!document.querySelector(
-      'iframe[src*="captcha"], iframe[src*="recaptcha"], iframe[src*="hcaptcha"],' +
-      '[class*="captcha"], [id*="captcha"],' +
-      'iframe[src*="challenge"], form[action*="checkpoint"],' +
-      '[class*="security-challenge"], [class*="security_verification"]'
+    var path = (location.pathname || '').toLowerCase();
+    if (/\\/(checkpoint|challenge|security-verification)\\b/.test(path)) {
+      dbg('captcha.match', { reason: 'path', path: path });
+      return true;
+    }
+    var candidates = document.querySelectorAll(
+      'iframe[src*="captcha" i], iframe[src*="recaptcha" i], iframe[src*="hcaptcha" i],' +
+      'iframe[src*="challenge" i], iframe[src*="arkose" i], iframe[src*="funcaptcha" i],' +
+      'form[action*="checkpoint" i],' +
+      '[class*="security-challenge" i], [class*="security_verification" i]'
     );
+    for (var i = 0; i < candidates.length; i++) {
+      var el = candidates[i];
+      if (!isVisibleCaptchaElement(el)) continue;
+      // Ignore the normal LinkedIn Easy Apply dialog itself
+      var src = (el.getAttribute && el.getAttribute('src')) || '';
+      var rect = el.getBoundingClientRect();
+      dbg('captcha.match', {
+        tag: el.tagName,
+        id: (el.id || '').slice(0, 40),
+        cls: String(el.className || '').slice(0, 60),
+        src: src.slice(0, 80),
+        w: Math.round(rect.width),
+        h: Math.round(rect.height)
+      });
+      return true;
+    }
+    return false;
   }
 
   async function warmupHumanBehavior() {
@@ -876,9 +909,14 @@ const SHARED_FORM_DOM_HELPERS = `
  * Polls until SPA cards finish rendering, scrolls lightly to load cards, and extracts
  * jobs across 3 resilient layers.
  */
-export function buildExtractJobsScript(fallbackCity: string): string {
+export function buildExtractJobsScript(
+  fallbackCity: string,
+  easyApplyOnly = true
+): string {
   const cityLiteral = JSON.stringify(fallbackCity);
+  const easyOnlyLiteral = JSON.stringify(Boolean(easyApplyOnly));
   return `(async function() {
+  var EASY_APPLY_ONLY = ${easyOnlyLiteral};
   function post(payload) {
     try {
       window.ReactNativeWebView && window.ReactNativeWebView.postMessage(JSON.stringify(payload));
@@ -894,11 +932,16 @@ export function buildExtractJobsScript(fallbackCity: string): string {
   }
 
   function hasSecurityChallenge() {
-    var href = (window.location.href || '').toLowerCase();
-    var bodyText = ((document.body && document.body.innerText) || '').toLowerCase();
-    var urlHit = /checkpoint|challenge|security-verification|captcha|restricted/.test(href);
-    var textHit = /security verification|unusual activity|verify your identity|account has been restricted|let's do a quick security check|تحقق أمني|تم تقييد|نشاط غير معتاد|أثبت أنك لست روبوت/.test(bodyText);
-    return urlHit || textHit;
+    var path = (window.location.pathname || '').toLowerCase();
+    if (/\\/(checkpoint|challenge|security-verification)\\b/.test(path)) return true;
+    var headings = Array.prototype.slice.call(document.querySelectorAll('h1, h2, [role="dialog"]'));
+    for (var i = 0; i < headings.length; i++) {
+      var txt = ((headings[i].innerText || headings[i].textContent) || '').toLowerCase();
+      if (/let's do a quick security check|account has been restricted|temporarily restricted|أثبت أنك لست روبوت|تم تقييد حسابك/.test(txt)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   function extractJobIdFromString(str) {
@@ -939,6 +982,7 @@ export function buildExtractJobsScript(fallbackCity: string): string {
   function parseCardDetails(container, fallbackTitle, fallbackCity) {
     var rawText = (container && container.innerText) || '';
     var alreadyApplied = /تم التقدم|تم التقديم|\\bapplied\\b/i.test(rawText);
+    var isEasyApply = /التقدم السهل|التقديم السهل|تقدم سهل|easy apply/i.test(rawText);
     var lines = rawText
       .split('\\n')
       .map(function(s) { return normalize(s); })
@@ -977,7 +1021,8 @@ export function buildExtractJobsScript(fallbackCity: string): string {
       title: title.slice(0, 120),
       company: company.slice(0, 90),
       city: city.slice(0, 80),
-      alreadyApplied: alreadyApplied
+      alreadyApplied: alreadyApplied,
+      isEasyApply: isEasyApply
     };
   }
 
@@ -996,6 +1041,7 @@ export function buildExtractJobsScript(fallbackCity: string): string {
         city: details.city,
         jobUrl: /^\\d+$/.test(jobId) ? ('https://www.linkedin.com/jobs/view/' + jobId + '/') : '',
         alreadyApplied: details.alreadyApplied,
+        isEasyApply: details.isEasyApply,
         cardIndex: typeof cardIndex === 'number' ? cardIndex : undefined
       });
     }
@@ -1049,6 +1095,25 @@ export function buildExtractJobsScript(fallbackCity: string): string {
 
   post({ type: 'SCRIPT_PROGRESS', message: 'جاري قراءة قائمة الوظائف من صفحة لنكد إن...' });
 
+  // LinkedIn's AI Job Search sometimes ignores f_AL=true in the URL — activate the Easy Apply filter pill if unselected
+  if (EASY_APPLY_ONLY) {
+    try {
+      var filterBtns = Array.prototype.slice.call(document.querySelectorAll('button, [role="button"], [role="checkbox"], [role="switch"]'));
+      for (var fb = 0; fb < filterBtns.length; fb++) {
+        var chip = filterBtns[fb];
+        var chipTxt = normalize(chip.innerText || chip.getAttribute('aria-label') || '');
+        if (/^(التقدم السهل|التقديم السهل|easy apply)$/i.test(chipTxt)) {
+          var isOn = chip.getAttribute('aria-checked') === 'true' || chip.getAttribute('aria-pressed') === 'true';
+          if (!isOn) {
+            chip.click();
+            await sleep(1800);
+          }
+          break;
+        }
+      }
+    } catch (e) {}
+  }
+
   var found = [];
   for (var attempt = 0; attempt < 20; attempt++) {
     if (hasSecurityChallenge()) {
@@ -1068,6 +1133,13 @@ export function buildExtractJobsScript(fallbackCity: string): string {
       try { window.scrollBy(0, 420); } catch (e) {}
     }
     await sleep(650);
+  }
+
+  if (EASY_APPLY_ONLY && found.length > 0) {
+    var easyOnlyList = found.filter(function(j) { return j.isEasyApply; });
+    if (easyOnlyList.length > 0) {
+      found = easyOnlyList;
+    }
   }
 
   try { window.scrollTo(0, 0); } catch (e) {}
@@ -1154,16 +1226,25 @@ export function buildProcessCurrentJobScript(options: {
   }
 
   function detectSecurityIssue() {
-    var href = (window.location.href || '').toLowerCase();
-    var bodyText = ((document.body && document.body.innerText) || '').toLowerCase();
-    if (/checkpoint|challenge|security-verification|captcha|restricted/.test(href)) {
+    var path = (window.location.pathname || '').toLowerCase();
+    if (/\\/(checkpoint|challenge|security-verification)\\b/.test(path)) {
+      dbg('security.match', { reason: 'path', path: path });
       return 'تم توجيه الصفحة إلى تحقق أمني أو كابتشا';
     }
-    if (/security verification|unusual activity|verify your identity|account has been restricted|let's do a quick security check|temporarily restricted|تحقق أمني|تم تقييد|نشاط غير معتاد|أثبت أنك لست روبوت/.test(bodyText)) {
-      return 'ظهرت رسالة تحقق أمني أو تقييد على الحساب';
-    }
-    if (document.querySelector('iframe[src*="captcha" i], iframe[title*="captcha" i], iframe[src*="challenge" i]')) {
+    if (detectCaptcha()) {
       return 'ظهر إطار تحقق أمني (كابتشا) داخل الصفحة';
+    }
+    // Check only visible headings/dialogs (never the job description body text)
+    var blocks = deepAll('h1, h2, [role="dialog"], [role="alert"]', document);
+    for (var i = 0; i < blocks.length; i++) {
+      var blk = blocks[i];
+      if (!isVisible(blk)) continue;
+      var txt = normalize(blk.innerText || blk.textContent || '').toLowerCase();
+      if (txt.length > 600) continue;
+      if (/let's do a quick security check|account has been restricted|temporarily restricted|verify your identity to continue|أثبت أنك لست روبوت|تم تقييد حسابك|لنجرِ تحققاً أمنياً سريعاً/.test(txt)) {
+        dbg('security.match', { reason: 'heading', text: txt.slice(0, 100) });
+        return 'ظهرت رسالة تحقق أمني أو تقييد على الحساب';
+      }
     }
     return null;
   }
@@ -1199,9 +1280,21 @@ export function buildProcessCurrentJobScript(options: {
   }
 
   function findEasyApply() {
-    var links = deepAll('a[href*="openSDUIApplyFlow"], a[href*="/apply/"][href*="/jobs/view/"]').filter(isVisible);
+    var easyRe = /easy apply|التقدم السهل|التقديم السهل|تقدم سهل|تقديم سهل/i;
+    var links = deepAll('a[href*="openSDUIApplyFlow"], a[href*="/apply/"][href*="/jobs/view/"]').filter(function(a) {
+      if (!isVisible(a)) return false;
+      var href = String(a.getAttribute('href') || a.href || '');
+      // Never treat external/offsite apply links ("التقدم ↗" / openOffsiteApply) as Easy Apply
+      if (/offsite|external/i.test(href) || a.getAttribute('target') === '_blank') return false;
+      var label = cleanLabel(a.getAttribute('aria-label') || '');
+      var text = cleanLabel(a.innerText || a.textContent || '');
+      if (easyRe.test(label) || easyRe.test(text)) return true;
+      // Only trust openSDUIApplyFlow without explicit text if it does NOT look like a plain external Apply button
+      if (/openSDUIApplyFlow/i.test(href) && !/^(التقدم|تقدم|apply|apply now)$/i.test(text)) return true;
+      return false;
+    });
     if (links.length) return links[0];
-    return findActionElement(document, /easy apply|التقدم السهل|التقديم السهل|تقدم سهل|تقديم سهل/i, true);
+    return findActionElement(document, easyRe, true);
   }
 
   async function dismissModalSafely() {
