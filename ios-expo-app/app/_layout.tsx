@@ -7,6 +7,7 @@ import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { initializeDatabase } from '@/db/client';
 import { ensureArabicRtl } from '@/lib/rtl';
+import { RunProvider } from '@/lib/RunContext';
 import { initPrivacySafeSentry } from '@/lib/sentry';
 
 // Initialize Sentry at module top-level before rendering any screens
@@ -36,9 +37,11 @@ function RootLayout() {
   return (
     <SafeAreaProvider>
       <StatusBar style="dark" />
-      <Stack screenOptions={{ headerShown: false }}>
-        <Stack.Screen name="(tabs)" />
-      </Stack>
+      <RunProvider>
+        <Stack screenOptions={{ headerShown: false }}>
+          <Stack.Screen name="(tabs)" />
+        </Stack>
+      </RunProvider>
     </SafeAreaProvider>
   );
 }

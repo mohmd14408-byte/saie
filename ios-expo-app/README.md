@@ -1,19 +1,22 @@
 # سعي — تطبيق iOS الشخصي (Expo + React Native + TypeScript)
 
-## الخطوة 1 (مكتملة ومُحسّنة)
-- هيكل المشروع المرتّب: `app/`، `components/`، `lib/`، `db/`
-- اسم التطبيق على الآيفون: **سعي** (`CFBundleDisplayName: سعي`) مع مشروع Xcode نظيف (`Sai`)
-- دعم العربية والاتجاه من اليمين لليسار (`RTL`) عبر الإضافة الرسمية `["expo-localization", { "supportsRTL": true }]` ووضع الواجهة `light`
-- شريط تنقل سفلي بـ `expo-router` من 4 شاشات مع `lazy: false` و`freezeOnBlur: false` لعدم إيقاف شاشة لنكد إن عند التنقل
-- شاشة `WebView` لتسجيل الدخول إلى LinkedIn مع السماح للإطارات الفرعية (`!request.isTopFrame`) لعمل التحقق الأمني والكابتشا، وحالة `unknown` للروابط غير المعروفة، وإعادة تحميل زر «صفحة الوظائف» دائماً عبر `injectJavaScript`
-- قاعدة بيانات `expo-sqlite` بمصدر واحد للجدول في `db/client.ts` مع قيد تفرد مزدوج `(job_external_id, is_dry_run)` واستبعاد سجلات التجربة من فحص منع تكرار الشركة (30 يوم)، و`drizzle-orm` للاستعلامات
-- تهيئة `@sentry/react-native` على مستوى الملف وتغليف الجذر بـ `Sentry.wrap` مع فلترة `beforeBreadcrumb` لحذف سجلات `console` والروابط
-- مسار GitHub Actions جاهز في `.github/workflows/build-ipa.yml` لبناء ملف `sai.ipa` غير الموقّع تلقائياً على `macos-latest`
+## الميزات المكتملة (الخطوات 1 + 2 + 3)
+- **الهيكل والتنقل العربي (`RTL`)**: 5 تبويبات عبر `expo-router` (`الرئيسية`، `لنكد إن`، `السجل`، `سيرتي` للعرض فقط، `الإعدادات`) مع `lazy: false` و`freezeOnBlur: false` لعدم إيقاف `WebView` عند التنقل.
+- **اسم التطبيق**: **سعي** على شاشة الآيفون (`CFBundleDisplayName: سعي`) مع هدف Xcode نظيف (`Sai`).
+- **تسجيل الدخول وحفظ الجلسة**: `WKWebView` محفوظة الجلسة داخل iOS دون حفظ كلمة المرور أبداً، مع السماح للإطارات الفرعية (`!request.isTopFrame`) لعمل التحقق الأمني والكابتشا، ورصد حالة الجلسة بما فيها `/notifications` و`/my-items` و`/search/`.
+- **التقديم الآلي الموحّد (`lib/linkedinApplyScript.ts`)**: بحث Easy Apply (`f_AL=true`)، قراءة الأزرار عبر `aria-label` و`role` والنصوص فقط (بدون أسماء CSS الهشة)، استخدام سيرتك المحفوظة على لنكد إن كما هي، قاعدة **عدم التخمين الصارمة** للأسئلة الإضافية (`تحتاج تدخل يدوي`)، و**وضع التجربة (Dry-Run)** مفعّل افتراضياً.
+- **الحماية والدفعات (`lib/RunContext.tsx`)**: تأخير عشوائي `30–90` ثانية مع عدّ تنازلي، إبقاء الشاشة مضاءة أثناء الدفعة (`expo-keep-awake`)، إيقاف فوري وإشعار محلي (`expo-notifications`) عند التحقق الأمني أو 3 أخطاء متتالية، وبدء تلقائي عبر أتمتة iOS Shortcuts (`sai://start`).
+- **السجل المحلي (`db/client.ts`) وتصدير CSV (`lib/csvExport.ts`)**: `expo-sqlite` + `drizzle-orm` بقيد تفرد `(job_external_id, is_dry_run)`، منع تكرار الشركة لـ 30 يوماً (للتقديم الفعلي فقط)، زر «أعد المحاولة» لوظيفة واحدة، وتصدير CSV بترميز UTF-8 BOM عبر `expo-sharing`.
+- **تبويب «سيرتي» (عرض فقط)**: عرض ثابت لملخص سيرتك الذاتية دون أي أزرار رفع أو تعديل.
+- **مراقبة الأخطاء**: `@sentry/react-native` عبر `process.env.EXPO_PUBLIC_SENTRY_DSN` فقط بدون أي أسرار مضمّنة ومع فلترة `console` وروابط التنقل.
+- **بناء تلقائي للآيفون**: `.github/workflows/build-ipa.yml` يبني `sai.ipa` غير الموقّع على `macos-15` وينشره مباشرة في GitHub Releases.
 
-## التشغيل المحلي
+## التشغيل المحلي والتحقق
 ```bash
-npm install
+npm ci
+npm run typecheck
 npm test
-npx expo prebuild --platform ios --clean
-npx expo run:ios
+npx expo export --platform ios
+npx expo install --check
+npx expo-doctor
 ```

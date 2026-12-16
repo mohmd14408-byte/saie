@@ -7,6 +7,7 @@ import {
   Copy,
   Download,
   FileCode2,
+  FileText,
   FolderTree,
   Globe,
   Home,
@@ -23,7 +24,7 @@ interface ExpoProjectFile {
   sizeBytes: number;
 }
 
-type SimTab = 'home' | 'linkedin' | 'history' | 'settings';
+type SimTab = 'home' | 'linkedin' | 'history' | 'cv' | 'settings';
 type SimSession = 'logged_out' | 'authenticated' | 'security_challenge' | 'unknown';
 
 export function ExpoIosStudioView() {
@@ -113,33 +114,33 @@ export function ExpoIosStudioView() {
         <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
           <div className="space-y-1.5 max-w-2xl">
             <div className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
-              Expo + React Native (TypeScript) · واجهة iOS عربية RTL · الخطوة 1 مكتملة
+              Expo + React Native (TypeScript) · واجهة iOS عربية RTL · جميع المراحل مكتملة (1 + 2 + 3)
             </div>
             <h1 className="text-xl sm:text-2xl font-bold text-slate-900 dark:text-white tracking-tight">
-              تطبيق «سعي» الشخصي للآيفون — الهيكل والتنقل وشاشة WebView
+              تطبيق «سعي» الشخصي للآيفون — التقديم الآلي ووضع التجربة والسجل
             </h1>
             <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-              تم بناء الخطوة الأولى بالكامل داخل المجلد{' '}
+              التطبيق جاهز بالكامل داخل{' '}
               <span className="font-mono text-slate-800 dark:text-slate-200">
                 ios-expo-app/
               </span>{' '}
-              بجميع المكتبات المطلوبة، مع حفظ جلسة لنكد إن عبر{' '}
-              <span className="font-mono">WKWebView</span> بدون حفظ كلمة المرور أبداً،
-              وبدون أي أسرار أو مفاتيح داخل الكود.
+              مع التقديم الآلي عبر <span className="font-mono">aria-label</span>، وضع
+              التجربة الآمن افتراضياً، الإعدادات، سجل SQLite وتصدير CSV، وتبويب «سيرتي»
+              للعرض فقط.
             </p>
           </div>
 
           <a
             href="/api/expo-project/download"
-            download="sai-ios-expo-step1.zip"
+            download="sai-ios-expo.zip"
             className="min-h-[48px] inline-flex items-center justify-center gap-2 px-5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold transition-colors whitespace-nowrap shrink-0 self-start lg:self-center"
           >
             <Download className="w-4 h-4" />
-            <span>تحميل مشروع سعي (الخطوة 1) ZIP</span>
+            <span>تحميل مشروع سعي الكامل ZIP</span>
           </a>
         </div>
 
-        {/* Step Roadmap Strip (Clean unboxed editorial steps) */}
+        {/* Step Roadmap Strip (All 3 milestones completed) */}
         <div className="mt-5 pt-4 border-t border-slate-100 dark:border-slate-800 grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
           <div className="space-y-1">
             <div className="font-bold text-emerald-700 dark:text-emerald-400 flex items-center gap-1.5">
@@ -147,23 +148,25 @@ export function ExpoIosStudioView() {
               <span>01. الهيكل والتنقل وWebView الدخول</span>
             </div>
             <p className="text-slate-600 dark:text-slate-400">
-              Expo Router (4 تبويبات RTL)، i18next، SQLite + Drizzle، Sentry بدون PII، وشاشة WebView.
+              Expo Router (5 تبويبات RTL)، i18next، SQLite + Drizzle، Sentry بدون PII، وجلسة WKWebView محفوظة.
             </p>
           </div>
           <div className="space-y-1">
-            <div className="font-bold text-slate-700 dark:text-slate-300">
-              02. الإعدادات وسكربت Easy Apply ووضع التجربة
+            <div className="font-bold text-emerald-700 dark:text-emerald-400 flex items-center gap-1.5">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>02. الإعدادات وسكربت Easy Apply ووضع التجربة</span>
             </div>
-            <p className="text-slate-500 dark:text-slate-400">
-              تأخير عشوائي 30–90 ثانية، إيقاف فوري عند التحقق الأمني أو 3 أخطاء، ونموذج react-hook-form + zod.
+            <p className="text-slate-600 dark:text-slate-400">
+              تأخير عشوائي 30–90 ثانية، عدم تخمين الأسئلة، إيقاف فوري عند التحقق الأمني أو 3 أخطاء، ووضع تجربة افتراضي.
             </p>
           </div>
           <div className="space-y-1">
-            <div className="font-bold text-slate-700 dark:text-slate-300">
-              03. السجل وتصدير CSV وإشعارات Shortcuts
+            <div className="font-bold text-emerald-700 dark:text-emerald-400 flex items-center gap-1.5">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>03. السجل وتصدير CSV وسيرتي وShortcuts</span>
             </div>
-            <p className="text-slate-500 dark:text-slate-400">
-              منع تكرار الشركة لـ 30 يوماً، إعادة محاولة لوظيفة واحدة، expo-keep-awake، و expo-notifications.
+            <p className="text-slate-600 dark:text-slate-400">
+              منع تكرار الشركة لـ 30 يوماً، إعادة محاولة لوظيفة واحدة، expo-keep-awake، expo-notifications، وsai://start.
             </p>
           </div>
         </div>
@@ -177,7 +180,7 @@ export function ExpoIosStudioView() {
             <div className="flex items-center gap-2">
               <Smartphone className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
               <h2 className="text-sm font-bold text-slate-900 dark:text-white">
-                معاينة تفاعلية لشاشات iOS (الخطوة 1)
+                معاينة تفاعلية لشاشات iOS (سعي)
               </h2>
             </div>
             <span className="text-xs text-slate-500 dark:text-slate-400">
@@ -197,7 +200,9 @@ export function ExpoIosStudioView() {
                     ? 'لنكد إن'
                     : simTab === 'history'
                       ? 'السجل'
-                      : 'الإعدادات'}
+                      : simTab === 'cv'
+                        ? 'سيرتي'
+                        : 'الإعدادات'}
               </span>
               <span>iOS</span>
             </div>
@@ -211,8 +216,17 @@ export function ExpoIosStudioView() {
                       ملخص اليوم
                     </div>
                     <div className="text-xs text-slate-500 dark:text-slate-400">
-                      جاهز لتسجيل الدخول في الخطوة 1
+                      أخصائي موارد بشرية · الرياض · الحد اليومي 12
                     </div>
+                  </div>
+
+                  <div className="bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 rounded-xl p-2.5 space-y-0.5">
+                    <div className="text-[11px] font-bold text-amber-900 dark:text-amber-300">
+                      وضع التجربة مفعّل (بدون إرسال فعلي)
+                    </div>
+                    <p className="text-[10px] text-amber-800 dark:text-amber-400">
+                      لإرسال الطلبات فعلياً أوقف «وضع التجربة» من تبويب الإعدادات.
+                    </p>
                   </div>
 
                   <div className="grid grid-cols-3 gap-2">
@@ -241,17 +255,8 @@ export function ExpoIosStudioView() {
                     onClick={() => setSimTab('linkedin')}
                     className="w-full min-h-[44px] rounded-xl bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700 transition-colors"
                   >
-                    فتح لنكد إن لتسجيل الدخول
+                    ابدأ دفعة التقديم (تجربة)
                   </button>
-
-                  <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 space-y-1">
-                    <div className="text-xs font-bold text-slate-900 dark:text-white">
-                      المرحلة الحالية: الخطوة 1
-                    </div>
-                    <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
-                      هيكل التطبيق والتنقل العربي وشاشة WebView جاهزة. في الخطوة التالية نضيف إعدادات البحث وسكربت التقديم ووضع التجربة.
-                    </p>
-                  </div>
                 </>
               )}
 
@@ -383,35 +388,67 @@ export function ExpoIosStudioView() {
               )}
 
               {simTab === 'history' && (
-                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-1.5">
-                  <div className="text-xs font-bold text-slate-900 dark:text-white">
-                    قاعدة البيانات المحلية جاهزة (SQLite + Drizzle)
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-slate-900 dark:text-white">
+                      سجل التقديم المحلي (SQLite)
+                    </span>
+                    <span className="text-[10px] font-bold text-emerald-700 dark:text-emerald-400">
+                      تصدير CSV
+                    </span>
                   </div>
-                  <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
-                    سيعرض هذا التبويب في الخطوة 3 كل وظيفة مع الحالة والسبب وزر «أعد المحاولة» وتصدير CSV عبر expo-sharing.
-                  </p>
+                  <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 space-y-1">
+                    <div className="text-xs font-bold text-slate-900 dark:text-white">
+                      HR Coordinator — شركة مثال
+                    </div>
+                    <p className="text-[11px] text-amber-700 dark:text-amber-400">
+                      تحتاج تدخل يدوي: تحتوي على أسئلة إضافية (لا يتم التخمين أبداً)
+                    </p>
+                    <div className="text-[10px] font-bold text-emerald-700 dark:text-emerald-400 pt-1">
+                      أعد المحاولة
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {simTab === 'cv' && (
+                <div className="space-y-2.5">
+                  <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3.5 space-y-1">
+                    <div className="text-xs font-bold text-slate-900 dark:text-white">
+                      محمد — أخصائي موارد بشرية
+                    </div>
+                    <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
+                      شاشة عرض ثابتة لملخص السيرة الذاتية فقط (بدون رفع أو تعديل). يستخدم «سعي» سيرتك المحفوظة داخل لنكد إن كما هي.
+                    </p>
+                  </div>
                 </div>
               )}
 
               {simTab === 'settings' && (
-                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-1.5">
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3.5 space-y-2">
                   <div className="text-xs font-bold text-slate-900 dark:text-white">
-                    إعدادات البحث والحد اليومي (افتراضي 12)
+                    إعدادات البحث ووضع التجربة
                   </div>
-                  <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
-                    سيتم ربط نموذج الإعدادات في الخطوة 2 عبر react-hook-form و zod وحفظها محلياً في AsyncStorage.
-                  </p>
+                  <div className="text-[11px] text-slate-600 dark:text-slate-400 space-y-1">
+                    <div>نوع الوظيفة: أخصائي موارد بشرية</div>
+                    <div>المدينة: الرياض</div>
+                    <div>الحد اليومي: 12</div>
+                    <div className="text-emerald-700 dark:text-emerald-400 font-semibold">
+                      وضع التجربة: مفعّل افتراضياً · Shortcuts: sai://start
+                    </div>
+                  </div>
                 </div>
               )}
             </div>
 
             {/* Simulated iOS Bottom Tab Bar */}
-            <div className="h-16 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 grid grid-cols-4 px-1">
+            <div className="h-16 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 grid grid-cols-5 px-1">
               {(
                 [
                   { id: 'home', label: 'الرئيسية', icon: Home },
                   { id: 'linkedin', label: 'لنكد إن', icon: Globe },
                   { id: 'history', label: 'السجل', icon: ClipboardList },
+                  { id: 'cv', label: 'سيرتي', icon: FileText },
                   { id: 'settings', label: 'الإعدادات', icon: SlidersHorizontal },
                 ] as const
               ).map((tab) => {

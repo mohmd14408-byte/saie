@@ -61,9 +61,12 @@ export function detectSessionStateFromUrl(rawUrl: string): LinkedInSessionState 
   if (
     url.includes('/feed') ||
     url.includes('/jobs') ||
+    url.includes('/notifications') ||
     url.includes('/mynetwork') ||
     url.includes('/in/') ||
-    url.includes('/messaging')
+    url.includes('/messaging') ||
+    url.includes('/my-items') ||
+    url.includes('/search/')
   ) {
     return 'authenticated';
   }

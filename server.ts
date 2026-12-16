@@ -140,7 +140,7 @@ async function startServer() {
         (f) => f.path !== 'package-lock.json'
       );
       res.json({
-        step: 1,
+        step: 3,
         projectName: 'sai-ios',
         files,
       });
@@ -160,7 +160,7 @@ async function startServer() {
       res.setHeader('Content-Type', 'application/zip');
       res.setHeader(
         'Content-Disposition',
-        'attachment; filename="sai-ios-expo-step1.zip"'
+        'attachment; filename="sai-ios-expo.zip"'
       );
       res.send(buffer);
     } catch {

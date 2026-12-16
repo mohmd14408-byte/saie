@@ -1,17 +1,200 @@
-import React from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import React, { useEffect, useState } from 'react';
+import {
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Switch,
+  Text,
+  TextInput,
+  View,
+} from 'react-native';
+import { zodResolver } from '@hookform/resolvers/zod';
+import { Controller, useForm } from 'react-hook-form';
 import { useTranslation } from 'react-i18next';
+import { useRunContext } from '@/lib/RunContext';
+import { settingsSchema, type AppSettings } from '@/lib/settingsStore';
 
 export default function SettingsScreen() {
   const { t } = useTranslation();
+  const { settings, updateSettings } = useRunContext();
+  const [savedNotice, setSavedNotice] = useState(false);
+
+  const {
+    control,
+    handleSubmit,
+    reset,
+    formState: { errors, isSubmitting },
+  } = useForm<AppSettings>({
+    resolver: zodResolver(settingsSchema),
+    defaultValues: settings,
+  });
+
+  useEffect(() => {
+    reset(settings);
+  }, [reset, settings]);
+
+  const onSubmit = async (data: AppSettings) => {
+    await updateSettings(data);
+    setSavedNotice(true);
+    setTimeout(() => setSavedNotice(false), 2400);
+  };
 
   return (
-    <View style={styles.screen}>
+    <ScrollView
+      style={styles.screen}
+      contentContainerStyle={styles.content}
+      keyboardShouldPersistTaps="handled"
+    >
+      {/* Search Criteria */}
       <View style={styles.card}>
-        <Text style={styles.title}>{t('settings.placeholderTitle')}</Text>
-        <Text style={styles.body}>{t('settings.placeholderBody')}</Text>
+        <Text style={styles.sectionTitle}>معايير البحث على لنكد إن</Text>
+
+        <View style={styles.field}>
+          <Text style={styles.label}>نوع الوظيفة</Text>
+          <Controller
+            control={control}
+            name="jobTitle"
+            render={({ field: { onChange, value } }) => (
+              <TextInput
+                style={styles.input}
+                value={value}
+                onChangeText={onChange}
+                placeholder="مثال: أخصائي موارد بشرية أو HR Assistant"
+                textAlign="right"
+              />
+            )}
+          />
+          {errors.jobTitle && (
+            <Text style={styles.errorText}>{errors.jobTitle.message}</Text>
+          )}
+        </View>
+
+        <View style={styles.field}>
+          <Text style={styles.label}>المدينة</Text>
+          <Controller
+            control={control}
+            name="city"
+            render={({ field: { onChange, value } }) => (
+              <TextInput
+                style={styles.input}
+                value={value}
+                onChangeText={onChange}
+                placeholder="مثال: الرياض"
+                textAlign="right"
+              />
+            )}
+          />
+          {errors.city && (
+            <Text style={styles.errorText}>{errors.city.message}</Text>
+          )}
+        </View>
+
+        <View style={styles.field}>
+          <Text style={styles.label}>كلمات أتجنبها (مفصولة بفاصلة)</Text>
+          <Controller
+            control={control}
+            name="excludedKeywordsText"
+            render={({ field: { onChange, value } }) => (
+              <TextInput
+                style={[styles.input, styles.multilineInput]}
+                value={value}
+                onChangeText={onChange}
+                placeholder="تمهير، Intern، Senior، Director، مبيعات"
+                multiline
+                textAlign="right"
+                textAlignVertical="top"
+              />
+            )}
+          />
+        </View>
+
+        <View style={styles.field}>
+          <Text style={styles.label}>الحد الأقصى اليومي (افتراضي 12)</Text>
+          <Controller
+            control={control}
+            name="dailyLimit"
+            render={({ field: { onChange, value } }) => (
+              <TextInput
+                style={styles.input}
+                value={value > 0 ? String(value) : ''}
+                onChangeText={(txt) => {
+                  const digits = txt.replace(/[^\d]/g, '');
+                  onChange(digits ? parseInt(digits, 10) : 0);
+                }}
+                keyboardType="number-pad"
+                placeholder="12"
+                textAlign="right"
+              />
+            )}
+          />
+          {errors.dailyLimit && (
+            <Text style={styles.errorText}>{errors.dailyLimit.message}</Text>
+          )}
+        </View>
       </View>
-    </View>
+
+      {/* Run Mode & Automation Controls */}
+      <View style={styles.card}>
+        <Text style={styles.sectionTitle}>وضع التشغيل والأتمتة الصباحية</Text>
+
+        <View style={styles.switchRow}>
+          <Controller
+            control={control}
+            name="dryRunMode"
+            render={({ field: { onChange, value } }) => (
+              <Switch
+                value={value}
+                onValueChange={onChange}
+                trackColor={{ false: '#cbd5e1', true: '#059669' }}
+              />
+            )}
+          />
+          <View style={styles.switchTextWrap}>
+            <Text style={styles.switchTitle}>وضع التجربة (بدون إرسال)</Text>
+            <Text style={styles.switchDesc}>
+              يفحص الوظائف والنماذج ويعرض النتيجة في السجل دون إرسال الطلب فعلياً.
+            </Text>
+          </View>
+        </View>
+
+        <View style={styles.divider} />
+
+        <View style={styles.switchRow}>
+          <Controller
+            control={control}
+            name="autoStartOnLaunch"
+            render={({ field: { onChange, value } }) => (
+              <Switch
+                value={value}
+                onValueChange={onChange}
+                trackColor={{ false: '#cbd5e1', true: '#059669' }}
+              />
+            )}
+          />
+          <View style={styles.switchTextWrap}>
+            <Text style={styles.switchTitle}>بدء الدفعة تلقائياً عند فتح التطبيق</Text>
+            <Text style={styles.switchDesc}>
+              مفيد مع أتمتة iOS Shortcuts الصباحية (يمكنك أيضاً فتح الرابط sai://start).
+            </Text>
+          </View>
+        </View>
+      </View>
+
+      <Pressable
+        disabled={isSubmitting}
+        onPress={handleSubmit(onSubmit)}
+        style={({ pressed }) => [
+          styles.saveButton,
+          pressed && styles.saveButtonPressed,
+        ]}
+      >
+        <Text style={styles.saveButtonText}>{t('settings.save')}</Text>
+      </Pressable>
+
+      {savedNotice && (
+        <Text style={styles.savedNotice}>{t('settings.saved')}</Text>
+      )}
+    </ScrollView>
   );
 }
 
@@ -19,26 +202,98 @@ const styles = StyleSheet.create({
   screen: {
     flex: 1,
     backgroundColor: '#f8fafc',
+  },
+  content: {
     padding: 16,
+    gap: 14,
   },
   card: {
     backgroundColor: '#ffffff',
     borderWidth: 1,
     borderColor: '#e2e8f0',
     borderRadius: 16,
-    padding: 18,
-    gap: 8,
+    padding: 16,
+    gap: 12,
   },
-  title: {
-    fontSize: 16,
+  sectionTitle: {
+    fontSize: 15,
     fontWeight: '700',
     color: '#0f172a',
     textAlign: 'right',
   },
-  body: {
-    fontSize: 14,
-    color: '#475569',
+  field: {
+    gap: 6,
+  },
+  label: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: '#334155',
     textAlign: 'right',
-    lineHeight: 22,
+  },
+  input: {
+    minHeight: 44,
+    borderWidth: 1,
+    borderColor: '#cbd5e1',
+    borderRadius: 10,
+    backgroundColor: '#f8fafc',
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    fontSize: 14,
+    color: '#0f172a',
+  },
+  multilineInput: {
+    minHeight: 82,
+  },
+  errorText: {
+    fontSize: 12,
+    color: '#be123c',
+    textAlign: 'right',
+  },
+  switchRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+  },
+  switchTextWrap: {
+    flex: 1,
+    gap: 2,
+  },
+  switchTitle: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: '#0f172a',
+    textAlign: 'right',
+  },
+  switchDesc: {
+    fontSize: 12,
+    color: '#64748b',
+    textAlign: 'right',
+    lineHeight: 18,
+  },
+  divider: {
+    height: 1,
+    backgroundColor: '#f1f5f9',
+  },
+  saveButton: {
+    minHeight: 50,
+    borderRadius: 14,
+    backgroundColor: '#059669',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  saveButtonPressed: {
+    opacity: 0.88,
+  },
+  saveButtonText: {
+    color: '#ffffff',
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  savedNotice: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#047857',
+    textAlign: 'center',
   },
 });

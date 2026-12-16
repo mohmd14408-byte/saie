@@ -1,16 +1,161 @@
-import React from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import React, { useMemo, useState } from 'react';
+import {
+  FlatList,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
 import { useTranslation } from 'react-i18next';
+import type { ApplicationRow, ApplicationStatus } from '@/db/schema';
+import { exportApplicationsCsv } from '@/lib/csvExport';
+import { useRunContext } from '@/lib/RunContext';
+
+type HistoryFilter = 'all' | 'applied' | 'dry_run' | 'attention';
+
+const STATUS_META: Record<
+  ApplicationStatus,
+  { label: string; color: string; bg: string }
+> = {
+  applied: { label: 'تم التقديم', color: '#065f46', bg: '#ecfdf5' },
+  dry_run: { label: 'تجربة ناجحة', color: '#92400e', bg: '#fffbeb' },
+  manual_required: { label: 'تحتاج تدخل يدوي', color: '#9a3412', bg: '#fff7ed' },
+  skipped: { label: 'تم التخطي', color: '#475569', bg: '#f1f5f9' },
+  failed: { label: 'فشل', color: '#9f1239', bg: '#fff1f2' },
+};
 
 export default function HistoryScreen() {
   const { t } = useTranslation();
+  const { history, retrySingleJob, phase } = useRunContext();
+  const [filter, setFilter] = useState<HistoryFilter>('all');
+  const [exportNote, setExportNote] = useState<string | null>(null);
+
+  const isRunning =
+    phase === 'searching' ||
+    phase === 'processing' ||
+    phase === 'waiting_delay';
+
+  const filtered = useMemo(() => {
+    return history.filter((row) => {
+      if (filter === 'all') return true;
+      if (filter === 'applied') return row.status === 'applied';
+      if (filter === 'dry_run') return row.status === 'dry_run';
+      return (
+        row.status === 'failed' ||
+        row.status === 'manual_required' ||
+        row.status === 'skipped'
+      );
+    });
+  }, [filter, history]);
+
+  const handleExport = async () => {
+    if (history.length === 0) {
+      setExportNote('لا توجد سجلات لتصديرها حالياً.');
+      return;
+    }
+    try {
+      const res = await exportApplicationsCsv(history);
+      setExportNote(
+        res.shared
+          ? 'تم فتح نافذة مشاركة ملف CSV.'
+          : 'تم حفظ ملف CSV داخل الجهاز.'
+      );
+    } catch {
+      setExportNote('تعذر تصدير ملف CSV حالياً.');
+    }
+  };
+
+  const renderItem = ({ item }: { item: ApplicationRow }) => {
+    const meta = STATUS_META[item.status] ?? STATUS_META.skipped;
+    const canRetry = item.status !== 'applied' && !isRunning;
+
+    return (
+      <View style={styles.card}>
+        <View style={styles.cardTop}>
+          <Text style={[styles.statusText, { color: meta.color, backgroundColor: meta.bg }]}>
+            {meta.label}
+          </Text>
+          <Text style={styles.dateText}>{item.appliedDate}</Text>
+        </View>
+
+        <Text style={styles.jobTitle}>{item.title}</Text>
+        <Text style={styles.companyText}>
+          {item.company} · {item.city}
+        </Text>
+
+        {item.reason ? (
+          <Text style={styles.reasonText}>{item.reason}</Text>
+        ) : null}
+
+        {canRetry && (
+          <View style={styles.cardActions}>
+            <Pressable
+              onPress={() => retrySingleJob(item)}
+              style={styles.retryButton}
+            >
+              <Text style={styles.retryButtonText}>{t('history.retry')}</Text>
+            </Pressable>
+          </View>
+        )}
+      </View>
+    );
+  };
 
   return (
     <View style={styles.screen}>
-      <View style={styles.card}>
-        <Text style={styles.title}>{t('history.placeholderTitle')}</Text>
-        <Text style={styles.body}>{t('history.placeholderBody')}</Text>
+      {/* Top Filter & Export Bar */}
+      <View style={styles.toolbar}>
+        <View style={styles.filterRow}>
+          {(
+            [
+              { id: 'all', label: 'الكل' },
+              { id: 'applied', label: 'قدّم' },
+              { id: 'dry_run', label: 'تجربة' },
+              { id: 'attention', label: 'فشل / تخطّى' },
+            ] as const
+          ).map((f) => {
+            const active = filter === f.id;
+            return (
+              <Pressable
+                key={f.id}
+                onPress={() => setFilter(f.id)}
+                style={[styles.filterBtn, active && styles.filterBtnActive]}
+              >
+                <Text
+                  style={[
+                    styles.filterText,
+                    active && styles.filterTextActive,
+                  ]}
+                >
+                  {f.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+
+        <Pressable onPress={handleExport} style={styles.exportButton}>
+          <Text style={styles.exportButtonText}>
+            {t('history.exportCsv')} ({history.length})
+          </Text>
+        </Pressable>
+
+        {exportNote ? (
+          <Text style={styles.exportNote}>{exportNote}</Text>
+        ) : null}
       </View>
+
+      <FlatList
+        data={filtered}
+        keyExtractor={(item) => String(item.id)}
+        renderItem={renderItem}
+        contentContainerStyle={styles.listContent}
+        ListEmptyComponent={
+          <View style={styles.emptyCard}>
+            <Text style={styles.emptyText}>{t('history.empty')}</Text>
+          </View>
+        }
+      />
     </View>
   );
 }
@@ -19,26 +164,139 @@ const styles = StyleSheet.create({
   screen: {
     flex: 1,
     backgroundColor: '#f8fafc',
-    padding: 16,
+  },
+  toolbar: {
+    backgroundColor: '#ffffff',
+    borderBottomWidth: 1,
+    borderBottomColor: '#e2e8f0',
+    padding: 12,
+    gap: 10,
+  },
+  filterRow: {
+    flexDirection: 'row',
+    gap: 6,
+  },
+  filterBtn: {
+    flex: 1,
+    minHeight: 38,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#e2e8f0',
+    backgroundColor: '#f8fafc',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 6,
+  },
+  filterBtnActive: {
+    backgroundColor: '#0f172a',
+    borderColor: '#0f172a',
+  },
+  filterText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: '#475569',
+  },
+  filterTextActive: {
+    color: '#ffffff',
+  },
+  exportButton: {
+    minHeight: 42,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#059669',
+    backgroundColor: '#ecfdf5',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  exportButtonText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#065f46',
+  },
+  exportNote: {
+    fontSize: 12,
+    color: '#475569',
+    textAlign: 'right',
+  },
+  listContent: {
+    padding: 14,
+    gap: 10,
   },
   card: {
     backgroundColor: '#ffffff',
     borderWidth: 1,
     borderColor: '#e2e8f0',
-    borderRadius: 16,
-    padding: 18,
-    gap: 8,
+    borderRadius: 14,
+    padding: 14,
+    gap: 6,
   },
-  title: {
-    fontSize: 16,
+  cardTop: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  statusText: {
+    fontSize: 11,
+    fontWeight: '700',
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 6,
+    overflow: 'hidden',
+  },
+  dateText: {
+    fontSize: 12,
+    color: '#64748b',
+    fontVariant: ['tabular-nums'],
+  },
+  jobTitle: {
+    fontSize: 15,
     fontWeight: '700',
     color: '#0f172a',
     textAlign: 'right',
   },
-  body: {
-    fontSize: 14,
+  companyText: {
+    fontSize: 13,
     color: '#475569',
     textAlign: 'right',
+  },
+  reasonText: {
+    fontSize: 12,
+    color: '#64748b',
+    textAlign: 'right',
+    lineHeight: 19,
+    backgroundColor: '#f8fafc',
+    borderRadius: 8,
+    padding: 8,
+  },
+  cardActions: {
+    flexDirection: 'row',
+    justifyContent: 'flex-start',
+    marginTop: 4,
+  },
+  retryButton: {
+    minHeight: 38,
+    paddingHorizontal: 14,
+    borderRadius: 10,
+    backgroundColor: '#0f172a',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  retryButtonText: {
+    color: '#ffffff',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  emptyCard: {
+    backgroundColor: '#ffffff',
+    borderWidth: 1,
+    borderColor: '#e2e8f0',
+    borderRadius: 14,
+    padding: 22,
+  },
+  emptyText: {
+    fontSize: 14,
+    color: '#64748b',
+    textAlign: 'center',
     lineHeight: 22,
   },
 });

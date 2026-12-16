@@ -1,13 +1,30 @@
 import * as Sentry from '@sentry/react-native';
-import { and, eq, gte } from 'drizzle-orm';
+import { and, desc, eq, gte } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/expo-sqlite';
 import { openDatabaseSync } from 'expo-sqlite';
 import * as schema from './schema';
-import { applications } from './schema';
+import {
+  applications,
+  type ApplicationRow,
+  type ApplicationStatus,
+  type NewApplicationRow,
+} from './schema';
 
 const sqlite = openDatabaseSync('sai.db');
 
 export const db = drizzle(sqlite, { schema });
+
+export function normalizeCompanyName(company: string): string {
+  return company
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim()
+    .replace(/\s+/g, ' ');
+}
+
+export function todayDateString(): string {
+  return new Date().toISOString().slice(0, 10);
+}
 
 /**
  * Single source of truth for SQLite schema creation.
@@ -53,6 +70,7 @@ export async function hasAppliedToCompanyWithinDays(
   companyNormalized: string,
   days = 30
 ): Promise<boolean> {
+  if (!companyNormalized) return false;
   const cutoffMs = Date.now() - days * 24 * 60 * 60 * 1000;
   const rows = await db
     .select({ id: applications.id })
@@ -89,4 +107,94 @@ export async function hasRecordedJobForMode(
     .limit(1);
 
   return rows.length > 0;
+}
+
+/**
+ * Inserts or updates a job application record keyed by (job_external_id, is_dry_run).
+ */
+export async function upsertApplicationRecord(input: {
+  jobExternalId: string;
+  title: string;
+  company: string;
+  city: string;
+  jobUrl: string;
+  status: ApplicationStatus;
+  reason?: string | null;
+  isDryRun: boolean;
+}): Promise<void> {
+  const now = Date.now();
+  const row: NewApplicationRow = {
+    jobExternalId: input.jobExternalId,
+    title: input.title,
+    company: input.company,
+    companyNormalized: normalizeCompanyName(input.company),
+    city: input.city,
+    jobUrl: input.jobUrl,
+    status: input.status,
+    reason: input.reason ?? null,
+    isDryRun: input.isDryRun,
+    appliedDate: todayDateString(),
+    createdAt: now,
+  };
+
+  await db
+    .insert(applications)
+    .values(row)
+    .onConflictDoUpdate({
+      target: [applications.jobExternalId, applications.isDryRun],
+      set: {
+        status: row.status,
+        reason: row.reason,
+        appliedDate: row.appliedDate,
+        createdAt: row.createdAt,
+      },
+    });
+}
+
+export async function listApplications(limit = 200): Promise<ApplicationRow[]> {
+  return db
+    .select()
+    .from(applications)
+    .orderBy(desc(applications.createdAt))
+    .limit(limit);
+}
+
+export interface DailySummaryStats {
+  applied: number;
+  dryRun: number;
+  skipped: number;
+  failed: number;
+  manualRequired: number;
+  totalProcessedToday: number;
+}
+
+export async function getTodaySummaryStats(): Promise<DailySummaryStats> {
+  const today = todayDateString();
+  const rows = await db
+    .select()
+    .from(applications)
+    .where(eq(applications.appliedDate, today));
+
+  let applied = 0;
+  let dryRun = 0;
+  let skipped = 0;
+  let failed = 0;
+  let manualRequired = 0;
+
+  for (const r of rows) {
+    if (r.status === 'applied') applied += 1;
+    else if (r.status === 'dry_run') dryRun += 1;
+    else if (r.status === 'skipped') skipped += 1;
+    else if (r.status === 'manual_required') manualRequired += 1;
+    else if (r.status === 'failed') failed += 1;
+  }
+
+  return {
+    applied,
+    dryRun,
+    skipped: skipped + manualRequired,
+    failed,
+    manualRequired,
+    totalProcessedToday: rows.length,
+  };
 }

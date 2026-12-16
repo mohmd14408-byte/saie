@@ -1,0 +1,639 @@
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from 'react';
+import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
+import * as Linking from 'expo-linking';
+import { useRouter } from 'expo-router';
+import {
+  getTodaySummaryStats,
+  hasAppliedToCompanyWithinDays,
+  hasRecordedJobForMode,
+  listApplications,
+  normalizeCompanyName,
+  upsertApplicationRecord,
+  type DailySummaryStats,
+} from '@/db/client';
+import type { ApplicationRow } from '@/db/schema';
+import {
+  buildExtractJobsScript,
+  buildLinkedInEasyApplySearchUrl,
+  buildProcessCurrentJobScript,
+  pickRandomDelaySeconds,
+  type DiscoveredJob,
+  type ScriptBridgeMessage,
+} from '@/lib/linkedinApplyScript';
+import { type LinkedInSessionState } from '@/lib/linkedinSession';
+import {
+  ensureNotificationPermissions,
+  sendLocalNotification,
+} from '@/lib/notifications';
+import {
+  DEFAULT_SETTINGS,
+  loadSettings,
+  parseExcludedKeywords,
+  saveSettings,
+  type AppSettings,
+} from '@/lib/settingsStore';
+
+const KEEP_AWAKE_TAG = 'sai-batch-runner';
+const MAX_CONSECUTIVE_FAILURES = 3;
+
+export type BatchRunPhase =
+  | 'idle'
+  | 'searching'
+  | 'processing'
+  | 'waiting_delay'
+  | 'stopped_security'
+  | 'stopped_failures'
+  | 'completed';
+
+export interface WebViewDriver {
+  navigate: (url: string) => void;
+  inject: (script: string) => void;
+}
+
+interface RunContextValue {
+  settings: AppSettings;
+  updateSettings: (next: AppSettings) => Promise<void>;
+  sessionState: LinkedInSessionState;
+  setSessionState: (state: LinkedInSessionState) => void;
+  todayStats: DailySummaryStats;
+  history: ApplicationRow[];
+  refreshData: () => Promise<void>;
+  phase: BatchRunPhase;
+  statusMessage: string;
+  currentJobTitle: string | null;
+  processedInBatch: number;
+  batchTarget: number;
+  countdownSeconds: number;
+  registerWebViewDriver: (driver: WebViewDriver | null) => void;
+  handleWebViewMessage: (rawData: string) => void;
+  handleWebViewLoadEnd: (url: string) => void;
+  startBatch: () => Promise<void>;
+  retrySingleJob: (row: ApplicationRow) => Promise<void>;
+  stopBatch: (reason?: string) => void;
+}
+
+const EMPTY_STATS: DailySummaryStats = {
+  applied: 0,
+  dryRun: 0,
+  skipped: 0,
+  failed: 0,
+  manualRequired: 0,
+  totalProcessedToday: 0,
+};
+
+const RunContext = createContext<RunContextValue | null>(null);
+
+export function RunProvider({ children }: { children: React.ReactNode }) {
+  const router = useRouter();
+  const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const [sessionState, setSessionState] =
+    useState<LinkedInSessionState>('loading');
+  const [todayStats, setTodayStats] = useState<DailySummaryStats>(EMPTY_STATS);
+  const [history, setHistory] = useState<ApplicationRow[]>([]);
+  const [phase, setPhase] = useState<BatchRunPhase>('idle');
+  const [statusMessage, setStatusMessage] = useState<string>('');
+  const [currentJobTitle, setCurrentJobTitle] = useState<string | null>(null);
+  const [processedInBatch, setProcessedInBatch] = useState(0);
+  const [batchTarget, setBatchTarget] = useState(DEFAULT_SETTINGS.dailyLimit);
+  const [countdownSeconds, setCountdownSeconds] = useState(0);
+
+  const driverRef = useRef<WebViewDriver | null>(null);
+  const abortFlagRef = useRef<boolean>(false);
+  const runningRef = useRef<boolean>(false);
+  const pendingLoadResolverRef = useRef<((url: string) => void) | null>(null);
+  const pendingMsgResolverRef = useRef<
+    ((msg: ScriptBridgeMessage) => void) | null
+  >(null);
+  const autoLaunchTriggeredRef = useRef<boolean>(false);
+  const shortcutsLaunchPendingRef = useRef<boolean>(false);
+  const settingsLoadedRef = useRef<boolean>(false);
+
+  const refreshData = useCallback(async () => {
+    try {
+      const [stats, rows] = await Promise.all([
+        getTodaySummaryStats(),
+        listApplications(250),
+      ]);
+      setTodayStats(stats);
+      setHistory(rows);
+    } catch {
+      // Errors already captured at DB init
+    }
+  }, []);
+
+  useEffect(() => {
+    loadSettings().then((loaded) => {
+      setSettings(loaded);
+      setBatchTarget(loaded.dailyLimit);
+      settingsLoadedRef.current = true;
+    });
+    refreshData();
+    ensureNotificationPermissions();
+  }, [refreshData]);
+
+  // Listen for iOS Shortcuts deep link (e.g. sai://start)
+  useEffect(() => {
+    const checkUrl = (url: string | null) => {
+      if (!url) return;
+      if (url.toLowerCase().startsWith('sai://')) {
+        shortcutsLaunchPendingRef.current = true;
+      }
+    };
+    Linking.getInitialURL().then(checkUrl).catch(() => {});
+    const sub = Linking.addEventListener('url', ({ url }) => checkUrl(url));
+    return () => sub.remove();
+  }, []);
+
+  const updateSettings = useCallback(async (next: AppSettings) => {
+    await saveSettings(next);
+    setSettings(next);
+    setBatchTarget(next.dailyLimit);
+  }, []);
+
+  const registerWebViewDriver = useCallback((driver: WebViewDriver | null) => {
+    driverRef.current = driver;
+  }, []);
+
+  const handleWebViewLoadEnd = useCallback((url: string) => {
+    const resolver = pendingLoadResolverRef.current;
+    if (resolver) {
+      pendingLoadResolverRef.current = null;
+      resolver(url);
+    }
+  }, []);
+
+  const handleWebViewMessage = useCallback((rawData: string) => {
+    try {
+      const msg = JSON.parse(rawData) as ScriptBridgeMessage;
+      const resolver = pendingMsgResolverRef.current;
+      if (resolver) {
+        pendingMsgResolverRef.current = null;
+        resolver(msg);
+      }
+    } catch {
+      // Ignore unrelated WebView messages
+    }
+  }, []);
+
+  const waitForNavigation = useCallback((targetUrl: string, timeoutMs = 25000) => {
+    return new Promise<string>((resolve, reject) => {
+      const driver = driverRef.current;
+      if (!driver) {
+        reject(new Error('شاشة لنكد إن غير جاهزة بعد'));
+        return;
+      }
+      const timer = setTimeout(() => {
+        pendingLoadResolverRef.current = null;
+        resolve(targetUrl);
+      }, timeoutMs);
+
+      pendingLoadResolverRef.current = (loadedUrl: string) => {
+        clearTimeout(timer);
+        resolve(loadedUrl);
+      };
+
+      driver.navigate(targetUrl);
+    });
+  }, []);
+
+  const runInjectedScript = useCallback(
+    (script: string, timeoutMs = 45000) => {
+      return new Promise<ScriptBridgeMessage>((resolve) => {
+        const driver = driverRef.current;
+        if (!driver) {
+          resolve({
+            type: 'JOB_FAILED',
+            reason: 'شاشة لنكد إن غير جاهزة',
+          });
+          return;
+        }
+        const timer = setTimeout(() => {
+          pendingMsgResolverRef.current = null;
+          resolve({
+            type: 'JOB_FAILED',
+            reason: 'انتهى وقت انتظار استجابة الصفحة',
+          });
+        }, timeoutMs);
+
+        pendingMsgResolverRef.current = (msg: ScriptBridgeMessage) => {
+          clearTimeout(timer);
+          resolve(msg);
+        };
+
+        driver.inject(script);
+      });
+    },
+    []
+  );
+
+  const waitRandomDelay = useCallback(async (seconds: number) => {
+    setPhase('waiting_delay');
+    setCountdownSeconds(seconds);
+    for (let remaining = seconds; remaining > 0; remaining--) {
+      if (abortFlagRef.current) break;
+      setCountdownSeconds(remaining);
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+    setCountdownSeconds(0);
+  }, []);
+
+  const stopBatch = useCallback((reason?: string) => {
+    abortFlagRef.current = true;
+    runningRef.current = false;
+    setCountdownSeconds(0);
+    setCurrentJobTitle(null);
+    deactivateKeepAwake(KEEP_AWAKE_TAG);
+    setPhase('idle');
+    if (reason) {
+      setStatusMessage(reason);
+    } else {
+      setStatusMessage('تم إيقاف الدفعة يدوياً.');
+    }
+  }, []);
+
+  const processJobItem = useCallback(
+    async (
+      job: DiscoveredJob,
+      currentSettings: AppSettings
+    ): Promise<ScriptBridgeMessage> => {
+      setCurrentJobTitle(`${job.title} — ${job.company}`);
+      setPhase('processing');
+      await waitForNavigation(job.jobUrl);
+      if (abortFlagRef.current) {
+        return { type: 'JOB_SKIPPED', reason: 'تم إيقاف الدفعة' };
+      }
+
+      const excludedKeywords = parseExcludedKeywords(
+        currentSettings.excludedKeywordsText
+      );
+      const script = buildProcessCurrentJobScript({
+        dryRun: currentSettings.dryRunMode,
+        excludedKeywords,
+      });
+
+      const outcome = await runInjectedScript(script);
+      return outcome;
+    },
+    [runInjectedScript, waitForNavigation]
+  );
+
+  const startBatch = useCallback(async () => {
+    if (runningRef.current) return;
+
+    if (sessionState !== 'authenticated') {
+      setStatusMessage('يرجى تسجيل الدخول إلى حسابك في لنكد إن أولاً.');
+      router.push('/(tabs)/linkedin');
+      return;
+    }
+
+    const activeSettings = await loadSettings();
+    setSettings(activeSettings);
+    setBatchTarget(activeSettings.dailyLimit);
+
+    runningRef.current = true;
+    abortFlagRef.current = false;
+    setProcessedInBatch(0);
+    setCurrentJobTitle(null);
+
+    let batchAppliedOrDry = 0;
+    let batchSkipped = 0;
+    let batchFailed = 0;
+    let consecutiveFailures = 0;
+
+    try {
+      await activateKeepAwakeAsync(KEEP_AWAKE_TAG);
+      router.push('/(tabs)/linkedin');
+
+      setPhase('searching');
+      setStatusMessage(
+        activeSettings.dryRunMode
+          ? 'وضع التجربة: جاري فتح نتائج Easy Apply بدون إرسال فعلي...'
+          : 'جاري فتح نتائج Easy Apply والبحث عن الوظائف الجديدة...'
+      );
+
+      const searchUrl = buildLinkedInEasyApplySearchUrl(
+        activeSettings.jobTitle,
+        activeSettings.city
+      );
+      await waitForNavigation(searchUrl);
+
+      if (abortFlagRef.current) return;
+
+      const extractResult = await runInjectedScript(
+        buildExtractJobsScript(activeSettings.city),
+        30000
+      );
+
+      if (extractResult.type === 'SECURITY_STOP') {
+        setPhase('stopped_security');
+        setStatusMessage(extractResult.reason);
+        await sendLocalNotification(
+          'توقف فوري — تحقق أمني في لنكد إن',
+          extractResult.reason
+        );
+        return;
+      }
+
+      if (extractResult.type !== 'JOBS_EXTRACTED' || extractResult.jobs.length === 0) {
+        setPhase('completed');
+        setStatusMessage('لم يتم العثور على وظائف Easy Apply مطابقة حالياً.');
+        await sendLocalNotification(
+          'انتهت جولة سعي',
+          'لم يتم العثور على وظائف Easy Apply جديدة مطابقة لإعداداتك.'
+        );
+        return;
+      }
+
+      const excludedList = parseExcludedKeywords(
+        activeSettings.excludedKeywordsText
+      );
+
+      for (const job of extractResult.jobs) {
+        if (abortFlagRef.current) break;
+        if (batchAppliedOrDry >= activeSettings.dailyLimit) break;
+
+        // 1. Check same job duplicate for current mode
+        const alreadyRecorded = await hasRecordedJobForMode(
+          job.jobExternalId,
+          activeSettings.dryRunMode
+        );
+        if (alreadyRecorded) {
+          continue;
+        }
+
+        // 2. Check 30-day company cooldown (live submissions only; dry-run excluded)
+        if (!activeSettings.dryRunMode) {
+          const companyInCooldown = await hasAppliedToCompanyWithinDays(
+            normalizeCompanyName(job.company),
+            30
+          );
+          if (companyInCooldown) {
+            batchSkipped += 1;
+            await upsertApplicationRecord({
+              ...job,
+              status: 'skipped',
+              reason: 'تم التقديم على نفس الشركة خلال آخر 30 يوماً',
+              isDryRun: false,
+            });
+            await refreshData();
+            continue;
+          }
+        }
+
+        // 3. Fast pre-check excluded keywords on title/company before opening
+        const quickHaystack = `${job.title} ${job.company}`.toLowerCase();
+        const hitKw = excludedList.find((kw) =>
+          quickHaystack.includes(kw.toLowerCase())
+        );
+        if (hitKw) {
+          batchSkipped += 1;
+          await upsertApplicationRecord({
+            ...job,
+            status: 'skipped',
+            reason: `تم التخطي لوجود كلمة مستبعدة: «${hitKw}»`,
+            isDryRun: activeSettings.dryRunMode,
+          });
+          await refreshData();
+          continue;
+        }
+
+        // 4. Random 30–90s human delay before subsequent requests
+        if (batchAppliedOrDry > 0) {
+          const delaySec = pickRandomDelaySeconds(30, 90);
+          setStatusMessage(
+            `فاصل أمان عشوائي قبل الوظيفة التالية (${delaySec} ثانية)...`
+          );
+          await waitRandomDelay(delaySec);
+          if (abortFlagRef.current) break;
+        }
+
+        // 5. Open and process job
+        const outcome = await processJobItem(job, activeSettings);
+
+        if (outcome.type === 'SECURITY_STOP') {
+          setPhase('stopped_security');
+          setStatusMessage(outcome.reason);
+          await sendLocalNotification(
+            'توقف فوري — تحقق أمني في لنكد إن',
+            outcome.reason
+          );
+          return;
+        }
+
+        if (outcome.type === 'JOB_APPLIED') {
+          consecutiveFailures = 0;
+          batchAppliedOrDry += 1;
+          setProcessedInBatch(batchAppliedOrDry);
+          await upsertApplicationRecord({
+            ...job,
+            status: 'applied',
+            reason: outcome.reason,
+            isDryRun: false,
+          });
+        } else if (outcome.type === 'JOB_DRY_RUN_OK') {
+          consecutiveFailures = 0;
+          batchAppliedOrDry += 1;
+          setProcessedInBatch(batchAppliedOrDry);
+          await upsertApplicationRecord({
+            ...job,
+            status: 'dry_run',
+            reason: outcome.reason,
+            isDryRun: true,
+          });
+        } else if (outcome.type === 'JOB_MANUAL_REQUIRED') {
+          consecutiveFailures = 0;
+          batchSkipped += 1;
+          await upsertApplicationRecord({
+            ...job,
+            status: 'manual_required',
+            reason: outcome.reason,
+            isDryRun: activeSettings.dryRunMode,
+          });
+        } else if (outcome.type === 'JOB_SKIPPED') {
+          batchSkipped += 1;
+          await upsertApplicationRecord({
+            ...job,
+            status: 'skipped',
+            reason: outcome.reason,
+            isDryRun: activeSettings.dryRunMode,
+          });
+        } else if (outcome.type === 'JOB_FAILED') {
+          consecutiveFailures += 1;
+          batchFailed += 1;
+          await upsertApplicationRecord({
+            ...job,
+            status: 'failed',
+            reason: outcome.reason,
+            isDryRun: activeSettings.dryRunMode,
+          });
+
+          if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+            setPhase('stopped_failures');
+            const stopMsg =
+              'تم إيقاف الدفعة تلقائياً بعد 3 محاولات فاشلة متتالية لحماية حسابك.';
+            setStatusMessage(stopMsg);
+            await refreshData();
+            await sendLocalNotification('توقف تلقائي — سعي', stopMsg);
+            return;
+          }
+        }
+
+        await refreshData();
+      }
+
+      if (!abortFlagRef.current) {
+        setPhase('completed');
+        const modeLabel = activeSettings.dryRunMode ? 'التجربة' : 'التقديم';
+        const summaryText = `اكتملت دفعة ${modeLabel}: ناجحة ${batchAppliedOrDry} · تخطّى ${batchSkipped} · فشل ${batchFailed}`;
+        setStatusMessage(summaryText);
+        await sendLocalNotification('ملخص دفعة سعي', summaryText);
+      }
+    } finally {
+      runningRef.current = false;
+      setCurrentJobTitle(null);
+      setCountdownSeconds(0);
+      deactivateKeepAwake(KEEP_AWAKE_TAG);
+      await refreshData();
+    }
+  }, [
+    processJobItem,
+    refreshData,
+    router,
+    runInjectedScript,
+    sessionState,
+    waitForNavigation,
+    waitRandomDelay,
+  ]);
+
+  // Auto-start batch when launched via iOS Shortcuts or autoStartOnLaunch setting
+  useEffect(() => {
+    if (!settingsLoadedRef.current) return;
+    if (sessionState !== 'authenticated') return;
+    if (runningRef.current || autoLaunchTriggeredRef.current) return;
+
+    if (shortcutsLaunchPendingRef.current || settings.autoStartOnLaunch) {
+      autoLaunchTriggeredRef.current = true;
+      shortcutsLaunchPendingRef.current = false;
+      startBatch();
+    }
+  }, [sessionState, settings.autoStartOnLaunch, startBatch]);
+
+  const retrySingleJob = useCallback(
+    async (row: ApplicationRow) => {
+      if (runningRef.current) return;
+      if (sessionState !== 'authenticated') {
+        setStatusMessage('سجّل الدخول إلى لنكد إن أولاً لإعادة المحاولة.');
+        router.push('/(tabs)/linkedin');
+        return;
+      }
+
+      const activeSettings = await loadSettings();
+      runningRef.current = true;
+      abortFlagRef.current = false;
+
+      try {
+        await activateKeepAwakeAsync(KEEP_AWAKE_TAG);
+        router.push('/(tabs)/linkedin');
+        setStatusMessage(`جاري إعادة المحاولة: ${row.title}`);
+
+        const outcome = await processJobItem(
+          {
+            jobExternalId: row.jobExternalId,
+            title: row.title,
+            company: row.company,
+            city: row.city,
+            jobUrl: row.jobUrl,
+          },
+          activeSettings
+        );
+
+        if (outcome.type === 'SECURITY_STOP') {
+          setPhase('stopped_security');
+          setStatusMessage(outcome.reason);
+          await sendLocalNotification(
+            'توقف فوري — تحقق أمني في لنكد إن',
+            outcome.reason
+          );
+          return;
+        }
+
+        const statusMap = {
+          JOB_APPLIED: 'applied',
+          JOB_DRY_RUN_OK: 'dry_run',
+          JOB_MANUAL_REQUIRED: 'manual_required',
+          JOB_SKIPPED: 'skipped',
+          JOB_FAILED: 'failed',
+        } as const;
+
+        if (outcome.type in statusMap) {
+          const mappedStatus =
+            statusMap[outcome.type as keyof typeof statusMap];
+          await upsertApplicationRecord({
+            jobExternalId: row.jobExternalId,
+            title: row.title,
+            company: row.company,
+            city: row.city,
+            jobUrl: row.jobUrl,
+            status: mappedStatus,
+            reason: 'reason' in outcome ? outcome.reason : '',
+            isDryRun: activeSettings.dryRunMode,
+          });
+          setStatusMessage(
+            'reason' in outcome ? outcome.reason : 'اكتملت إعادة المحاولة'
+          );
+        }
+
+        setPhase('completed');
+      } finally {
+        runningRef.current = false;
+        setCurrentJobTitle(null);
+        deactivateKeepAwake(KEEP_AWAKE_TAG);
+        await refreshData();
+      }
+    },
+    [processJobItem, refreshData, router, sessionState]
+  );
+
+  return (
+    <RunContext.Provider
+      value={{
+        settings,
+        updateSettings,
+        sessionState,
+        setSessionState,
+        todayStats,
+        history,
+        refreshData,
+        phase,
+        statusMessage,
+        currentJobTitle,
+        processedInBatch,
+        batchTarget,
+        countdownSeconds,
+        registerWebViewDriver,
+        handleWebViewMessage,
+        handleWebViewLoadEnd,
+        startBatch,
+        retrySingleJob,
+        stopBatch,
+      }}
+    >
+      {children}
+    </RunContext.Provider>
+  );
+}
+
+export function useRunContext(): RunContextValue {
+  const ctx = useContext(RunContext);
+  if (!ctx) {
+    throw new Error('useRunContext must be used inside RunProvider');
+  }
+  return ctx;
+}

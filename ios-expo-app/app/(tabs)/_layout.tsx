@@ -61,6 +61,13 @@ export default function TabsLayout() {
         }}
       />
       <Tabs.Screen
+        name="cv"
+        options={{
+          title: t('tabs.cv'),
+          tabBarIcon: ({ color }) => <NavSvgIcon name="cv" color={color} />,
+        }}
+      />
+      <Tabs.Screen
         name="settings"
         options={{
           title: t('tabs.settings'),

@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Pressable,
@@ -13,35 +13,39 @@ import {
   detectSessionStateFromUrl,
   isTrustedLinkedInUrl,
   LINKEDIN_URLS,
-  type LinkedInSessionState,
 } from '@/lib/linkedinSession';
+import { useRunContext } from '@/lib/RunContext';
 
 /**
- * Step 1 LinkedIn Login WebView:
- * - User signs in directly inside iOS WKWebView.
- * - Session cookies persist natively via sharedCookiesEnabled + incognito={false}.
- * - Passwords are NEVER captured, logged, or stored anywhere in the app.
+ * LinkedIn WebView Screen:
+ * - Persists user session natively via iOS WKWebView cookies (never stores passwords).
+ * - Exposes a clean navigation + script-injection driver to RunContext for Easy Apply batches.
+ * - Allows non-top-frame subframes (!request.isTopFrame) so captcha/security verification works.
  */
 export default function LinkedInScreen() {
   const { t } = useTranslation();
   const webViewRef = useRef<WebView | null>(null);
   const [currentUrl, setCurrentUrl] = useState<string>(LINKEDIN_URLS.login);
-  const [sessionState, setSessionState] =
-    useState<LinkedInSessionState>('loading');
 
-  const handleNavigationChange = (navState: WebViewNavigation) => {
-    if (!navState.url) return;
-    if (navState.loading) {
-      setSessionState('loading');
-      return;
-    }
-    setSessionState(detectSessionStateFromUrl(navState.url));
-  };
+  const {
+    settings,
+    sessionState,
+    setSessionState,
+    phase,
+    statusMessage,
+    countdownSeconds,
+    registerWebViewDriver,
+    handleWebViewMessage,
+    handleWebViewLoadEnd,
+    startBatch,
+    stopBatch,
+  } = useRunContext();
 
-  /**
-   * Navigates to and reloads the target URL inside the active WebView even if
-   * the WebView is already on that same URL.
-   */
+  const isRunning =
+    phase === 'searching' ||
+    phase === 'processing' ||
+    phase === 'waiting_delay';
+
   const navigateOrReloadUrl = (targetUrl: string) => {
     setSessionState('loading');
     setCurrentUrl(targetUrl);
@@ -50,21 +54,67 @@ export default function LinkedInScreen() {
     );
   };
 
+  useEffect(() => {
+    registerWebViewDriver({
+      navigate: (url: string) => {
+        setCurrentUrl(url);
+        webViewRef.current?.injectJavaScript(
+          `window.location.href = ${JSON.stringify(url)}; true;`
+        );
+      },
+      inject: (script: string) => {
+        webViewRef.current?.injectJavaScript(script);
+      },
+    });
+    return () => registerWebViewDriver(null);
+  }, [registerWebViewDriver]);
+
+  const handleNavigationChange = (navState: WebViewNavigation) => {
+    if (!navState.url) return;
+    if (navState.loading) {
+      setSessionState('loading');
+      return;
+    }
+    const detected = detectSessionStateFromUrl(navState.url);
+    setSessionState(detected);
+    if (detected === 'security_challenge' && isRunning) {
+      stopBatch('تم إيقاف الدفعة تلقائياً لظهور تحقق أمني في لنكد إن.');
+    }
+  };
+
   return (
     <View style={styles.screen}>
       {/* Compact Arabic Status + Action Toolbar */}
       <View style={styles.topPanel}>
         <SessionStatusBar state={sessionState} />
 
-        <Text style={styles.privacyNote}>{t('linkedin.privacyNote')}</Text>
+        {isRunning && (
+          <View style={styles.runningBar}>
+            <Text style={styles.runningText} numberOfLines={2}>
+              {countdownSeconds > 0
+                ? `انتظار عشوائي: ${countdownSeconds} ثانية — ${statusMessage}`
+                : statusMessage || 'جاري تنفيذ الدفعة...'}
+            </Text>
+            <Pressable
+              onPress={() => stopBatch()}
+              style={styles.stopSmallButton}
+            >
+              <Text style={styles.stopSmallText}>إيقاف</Text>
+            </Pressable>
+          </View>
+        )}
 
         <View style={styles.actionsRow}>
-          <Pressable
-            onPress={() => webViewRef.current?.reload()}
-            style={styles.actionButton}
-          >
-            <Text style={styles.actionButtonText}>{t('linkedin.reload')}</Text>
-          </Pressable>
+          {sessionState === 'authenticated' && !isRunning && (
+            <Pressable
+              onPress={startBatch}
+              style={[styles.actionButton, styles.startButton]}
+            >
+              <Text style={styles.startButtonText}>
+                {settings.dryRunMode ? 'ابدأ (تجربة)' : 'ابدأ التقديم'}
+              </Text>
+            </Pressable>
+          )}
 
           <Pressable
             onPress={() => navigateOrReloadUrl(LINKEDIN_URLS.jobs)}
@@ -75,7 +125,14 @@ export default function LinkedInScreen() {
             </Text>
           </Pressable>
 
-          {sessionState === 'authenticated' && (
+          <Pressable
+            onPress={() => webViewRef.current?.reload()}
+            style={styles.actionButton}
+          >
+            <Text style={styles.actionButtonText}>{t('linkedin.reload')}</Text>
+          </Pressable>
+
+          {sessionState === 'authenticated' && !isRunning && (
             <Pressable
               onPress={() => navigateOrReloadUrl(LINKEDIN_URLS.logout)}
               style={[styles.actionButton, styles.logoutButton]}
@@ -100,6 +157,16 @@ export default function LinkedInScreen() {
           allowsBackForwardNavigationGestures={true}
           startInLoadingState={true}
           onNavigationStateChange={handleNavigationChange}
+          onLoadEnd={(event) => {
+            if (event.nativeEvent?.url) {
+              handleWebViewLoadEnd(event.nativeEvent.url);
+            }
+          }}
+          onMessage={(event) => {
+            if (event.nativeEvent?.data) {
+              handleWebViewMessage(event.nativeEvent.data);
+            }
+          }}
           onShouldStartLoadWithRequest={(request) => {
             if (!request.isTopFrame) return true;
             return isTrustedLinkedInUrl(request.url);
@@ -121,7 +188,7 @@ const styles = StyleSheet.create({
     backgroundColor: '#f8fafc',
   },
   topPanel: {
-    paddingHorizontal: 14,
+    paddingHorizontal: 12,
     paddingTop: 10,
     paddingBottom: 10,
     gap: 8,
@@ -129,19 +196,44 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
     borderBottomColor: '#e2e8f0',
   },
-  privacyNote: {
+  runningBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    backgroundColor: '#ecfdf5',
+    borderWidth: 1,
+    borderColor: '#a7f3d0',
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  runningText: {
+    flex: 1,
     fontSize: 12,
-    color: '#64748b',
+    fontWeight: '600',
+    color: '#065f46',
     textAlign: 'right',
-    lineHeight: 18,
+  },
+  stopSmallButton: {
+    backgroundColor: '#be123c',
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+  stopSmallText: {
+    color: '#ffffff',
+    fontSize: 12,
+    fontWeight: '700',
   },
   actionsRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     gap: 8,
   },
   actionButton: {
-    minHeight: 40,
-    paddingHorizontal: 14,
+    minHeight: 38,
+    paddingHorizontal: 12,
     borderRadius: 10,
     borderWidth: 1,
     borderColor: '#cbd5e1',
@@ -150,16 +242,25 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   actionButtonText: {
-    fontSize: 13,
+    fontSize: 12,
     fontWeight: '600',
     color: '#0f172a',
+  },
+  startButton: {
+    backgroundColor: '#059669',
+    borderColor: '#059669',
+  },
+  startButtonText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#ffffff',
   },
   logoutButton: {
     borderColor: '#fecdd3',
     backgroundColor: '#fff1f2',
   },
   logoutButtonText: {
-    fontSize: 13,
+    fontSize: 12,
     fontWeight: '600',
     color: '#be123c',
   },
