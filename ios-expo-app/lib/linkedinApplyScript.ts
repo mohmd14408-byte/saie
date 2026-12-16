@@ -28,7 +28,17 @@ export interface DiscoveredJob {
 }
 
 export type ScriptBridgeMessage =
-  | { type: 'SCRIPT_PROGRESS'; message: string }
+  | { type: 'SCRIPT_PROGRESS'; message: string; runId?: string }
+  | { type: 'SCRIPT_DEBUG'; step: string; data?: unknown; runId?: string }
+  | { type: 'SCRIPT_HEARTBEAT'; runId?: string }
+  | {
+      type: 'PAGE_PROBE';
+      token: string;
+      href: string;
+      stale: boolean;
+      ready: boolean;
+      size: number;
+    }
   | {
       type: 'FORM_QUESTIONS_REQUEST';
       requestId: string;
@@ -96,11 +106,48 @@ const SHARED_FORM_DOM_HELPERS = `
   }
 
   function sleep(ms) {
-    return new Promise(function(resolve) { setTimeout(resolve, ms); });
+    return new Promise(function(resolve, reject) {
+      setTimeout(function() {
+        if (window.__SAI_ABORT__) reject(new Error('SAI_ABORTED')); else resolve();
+      }, ms);
+    });
   }
 
   function normalize(str) {
     return String(str || '').replace(/\\s+/g, ' ').trim();
+  }
+
+  function dbg(step, data) { post({ type: 'SCRIPT_DEBUG', step: step, data: data }); }
+
+  // querySelectorAll that also walks OPEN shadow roots (LinkedIn may mount Easy Apply in #interop-outlet)
+  function deepAll(selector, root) {
+    var out = [];
+    (function walk(node) {
+      if (!node || !node.querySelectorAll) return;
+      if (node.shadowRoot) walk(node.shadowRoot);
+      var all = node.querySelectorAll('*');
+      for (var i = 0; i < all.length; i++) {
+        if (all[i].matches(selector)) out.push(all[i]);
+        if (all[i].shadowRoot) walk(all[i].shadowRoot);
+      }
+    })(root || document);
+    return out;
+  }
+
+  function deepText(root) {
+    var node = root || document.body;
+    if (!node) return '';
+    var text = node.innerText || node.textContent || '';
+    deepAll('*', node).forEach(function(el) {
+      if (!el.shadowRoot) return;
+      Array.prototype.forEach.call(el.shadowRoot.children, function(c) { text += ' ' + (c.innerText || ''); });
+    });
+    return text;
+  }
+
+  // Removes bidi marks, tashkeel and tatweel that break Arabic regex matching
+  function cleanLabel(str) {
+    return normalize(String(str || '').replace(/[\\u200e\\u200f\\u202a-\\u202e\\u2066-\\u2069\\u064b-\\u065f\\u0640]/g, ''));
   }
 
   function isVisible(el) {
@@ -118,7 +165,8 @@ const SHARED_FORM_DOM_HELPERS = `
     if (aria && aria.length >= 2) return aria;
     var labelledBy = el.getAttribute('aria-labelledby');
     if (labelledBy) {
-      var refEl = document.getElementById(labelledBy);
+      var rootNode = el.getRootNode();
+      var refEl = rootNode.getElementById ? rootNode.getElementById(labelledBy) : null;
       if (refEl) {
         var refTxt = normalize(refEl.innerText || refEl.textContent || '');
         if (refTxt) return refTxt.slice(0, 260);
@@ -277,7 +325,7 @@ const SHARED_FORM_DOM_HELPERS = `
     var checkboxes = Array.prototype.slice.call(container.querySelectorAll('input[type="checkbox"]'));
     for (var c = 0; c < checkboxes.length; c++) {
       var cb = checkboxes[c];
-      if (!isVisible(cb) || cb.disabled || cb.checked) continue;
+      if (!(isVisible(cb) || isVisible(cb.closest('label') || cb.parentElement)) || cb.disabled || cb.checked) continue;
       var cbLbl = labelForControl(container, cb);
       var cbReq = isControlRequired(cb, cbLbl);
       if (!cbReq) continue;
@@ -302,7 +350,8 @@ const SHARED_FORM_DOM_HELPERS = `
       var timer = setTimeout(function() {
         delete window.__SAI_PENDING_AGENT__[reqId];
         resolve([]);
-      }, 28000);
+      dbg('agent.timeout', { requestId: reqId });
+      }, 40000);
 
       window.__SAI_PENDING_AGENT__[reqId] = function(answers) {
         clearTimeout(timer);
@@ -546,6 +595,18 @@ export function buildExtractJobsScript(fallbackCity: string): string {
       });
     }
 
+    // Layer 0: new /jobs/search-results/ UI: no links, hashed classes, id lives in componentkey
+    var keyed = Array.prototype.slice.call(
+      document.querySelectorAll('[componentkey^="job-card-component-ref-"]')
+    );
+    for (var q = 0; q < keyed.length; q++) {
+      var keyMatch = String(keyed[q].getAttribute('componentkey')).match(/(\\d{6,})/);
+      if (!keyMatch) continue;
+      var p = keyed[q].querySelector('p, strong, h3');
+      pushJob(keyMatch[1], keyed[q], p ? p.innerText : '');
+      if (jobs.length >= 25) return jobs;
+    }
+
     // Layer 1: Anchor links (handles /jobs/view/123, /jobs/view/slug-123, currentJobId=123)
     var links = Array.prototype.slice.call(
       document.querySelectorAll('a[href*="/jobs/view/"], a[href*="currentJobId="], a[href*="jobPosting"]')
@@ -578,33 +639,6 @@ export function buildExtractJobsScript(fallbackCity: string): string {
       if (jobs.length >= 25) return jobs;
     }
 
-    // Layer 3: Scan list items / mobile SPA job cards fallback
-    var listItems = Array.prototype.slice.call(
-      document.querySelectorAll('main li, ul li, [role="list"] [role="listitem"], article')
-    );
-    var cardCounter = 0;
-    for (var m = 0; m < listItems.length; m++) {
-      var li = listItems[m];
-      var text = normalize(li.innerText || '');
-      if (text.length < 15 || text.length > 600) continue;
-
-      var looksLikeJob =
-        /التقدم السهل|التقديم السهل|easy apply|تم التقدم|تم التقديم|مراجعة المتقدمين|actively reviewing|منذ\\s+\\d|\\bago\\b/i.test(text);
-      if (!looksLikeJob) continue;
-
-      var embeddedId = extractJobIdFromString(li.innerHTML || '');
-      if (embeddedId) {
-        var h = li.querySelector('h1, h2, h3, h4, strong, a');
-        pushJob(embeddedId, li, h ? h.innerText : '');
-      } else {
-        li.setAttribute('data-sai-card-index', String(cardCounter));
-        var h2 = li.querySelector('h1, h2, h3, h4, strong, span, div');
-        pushJob('card_' + cardCounter, li, h2 ? h2.innerText : '', cardCounter);
-        cardCounter += 1;
-      }
-      if (jobs.length >= 25) return jobs;
-    }
-
     return jobs;
   }
 
@@ -632,6 +666,15 @@ export function buildExtractJobsScript(fallbackCity: string): string {
   }
 
   try { window.scrollTo(0, 0); } catch (e) {}
+
+  post({ type: 'SCRIPT_DEBUG', step: 'extract.result', data: {
+    url: location.pathname + location.search.slice(0, 120),
+    found: found.length,
+    componentkey: document.querySelectorAll('[componentkey^="job-card-component-ref-"]').length,
+    viewLinks: document.querySelectorAll('a[href*="/jobs/view/"]').length,
+    dataJobId: document.querySelectorAll('[data-job-id], [data-occludable-job-id]').length,
+    textStart: found.length ? undefined : normalize((document.body && document.body.innerText) || '').slice(0, 200)
+  } });
 
   post({
     type: 'JOBS_EXTRACTED',
@@ -669,6 +712,7 @@ export function buildProcessCurrentJobScript(options: {
   excludedKeywords: string[];
   knownTitle?: string;
   knownCompany?: string;
+  runId: string;
 }): string {
   const dryRunLiteral = JSON.stringify(Boolean(options.dryRun));
   const aiEnabledLiteral = JSON.stringify(Boolean(options.aiFormAgentEnabled));
@@ -682,8 +726,18 @@ export function buildProcessCurrentJobScript(options: {
   var EXCLUDED = ${excludedLiteral};
   var KNOWN_TITLE = ${knownTitleLiteral};
   var KNOWN_COMPANY = ${knownCompanyLiteral};
+  var RUN_ID = ${JSON.stringify(options.runId)};
+
+  if (window.__SAI_RUN__ === RUN_ID) return;
+  window.__SAI_RUN__ = RUN_ID;
+  window.__SAI_ABORT__ = false;
 
   ${SHARED_FORM_DOM_HELPERS}
+
+  var rawPost = post;
+  post = function(payload) { payload.runId = RUN_ID; rawPost(payload); };
+  var heartbeat = setInterval(function() { post({ type: 'SCRIPT_HEARTBEAT' }); }, 3000);
+  dbg('process.start', { path: location.pathname, search: location.search.slice(0, 80) });
 
   function currentJobIdFromUrl() {
     var href = window.location.href || '';
@@ -720,18 +774,26 @@ export function buildProcessCurrentJobScript(options: {
   function findActionElement(root, pattern, includeLinks) {
     var scope = root || document;
     var selector = includeLinks ? 'button, a, [role="button"]' : 'button, [role="button"]';
-    var items = Array.prototype.slice.call(scope.querySelectorAll(selector));
+    var items = deepAll(selector, scope);
     for (var i = 0; i < items.length; i++) {
       var el = items[i];
       if (!isVisible(el) || el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
-      if (root === document && isFilterChip(el)) continue;
-      var label = normalize(el.getAttribute('aria-label') || '');
-      var text = normalize(el.innerText || el.textContent || '');
-      if (pattern.test(label) || pattern.test(text)) {
+      // Never treat a whole job card (which contains the words "Easy Apply") as the button
+      if (el.closest('[componentkey^="job-card-component-ref-"], [data-job-id], [data-occludable-job-id]') && scope === document) continue;
+      if (scope === document && (isFilterChip(el) || el.closest('[role="radiogroup"], [role="toolbar"]') || el.getAttribute('role') === 'radio')) continue;
+      var label = cleanLabel(el.getAttribute('aria-label') || '');
+      var text = cleanLabel(el.innerText || el.textContent || '');
+      if ((label.length <= 120 && pattern.test(label)) || (text.length <= 45 && pattern.test(text))) {
         return el;
       }
     }
     return null;
+  }
+
+  function findEasyApply() {
+    var links = deepAll('a[href*="openSDUIApplyFlow"], a[href*="/apply/"][href*="/jobs/view/"]').filter(isVisible);
+    if (links.length) return links[0];
+    return findActionElement(document, /easy apply|التقدم السهل|التقديم السهل|تقدم سهل|تقديم سهل/i, true);
   }
 
   function clickSafely(el) {
@@ -757,25 +819,28 @@ export function buildProcessCurrentJobScript(options: {
   }
 
   function getActiveApplyContainer() {
-    var modal = document.querySelector('[role="dialog"], [aria-modal="true"]');
-    if (modal && isVisible(modal)) return modal;
-
-    var forms = Array.prototype.slice.call(document.querySelectorAll('form'));
-    for (var i = 0; i < forms.length; i++) {
-      var f = forms[i];
-      if (!isVisible(f)) continue;
-      if (
-        findActionElement(f, /submit application|إرسال الطلب|تقديم الطلب|review|مراجعة|next|التالي|متابعة|continue/i, false)
-      ) {
-        return f;
-      }
+    var nextPattern = /submit|إرسال|تقديم الطلب|review|مراجعة|next|التالي|متابعة|continue/i;
+    var dialogs = deepAll('dialog[open], [role="dialog"], [aria-modal="true"]').filter(isVisible);
+    for (var d = 0; d < dialogs.length; d++) {
+      if (dialogs[d].querySelector('input, select, textarea') || findActionElement(dialogs[d], nextPattern, false)) return dialogs[d];
     }
-
-    if (/\\/apply\\b/i.test(window.location.href || '')) {
+    var forms = deepAll('form').filter(isVisible);
+    for (var i = 0; i < forms.length; i++) {
+      if (findActionElement(forms[i], nextPattern, false)) return forms[i];
+    }
+    if (/\\/apply\\b|openSDUIApplyFlow/i.test(window.location.href || '')) {
       return document.querySelector('main') || document.body;
     }
-
     return null;
+  }
+
+  function findAppliedMarker() {
+    return deepAll('span, p, div, h2, h3').some(function(el) {
+      if (el.children.length > 3 || !isVisible(el)) return false;
+      if (el.closest('[componentkey^="job-card-component-ref-"], [data-job-id], li')) return false;
+      var t = cleanLabel(el.textContent || '');
+      return t.length < 60 && /^(تم التقدم|تم التقديم|تقدمت لهذه الوظيفة|applied( \\d|$| on)|application (submitted|sent))/i.test(t);
+    });
   }
 
   function findVisibleValidationAlert(container) {
@@ -809,19 +874,14 @@ export function buildProcessCurrentJobScript(options: {
         return;
       }
 
-      var mainScope = document.querySelector('main') || document.body;
-      var topText = normalize((mainScope && mainScope.innerText) || '').slice(0, 900);
-
-      if (/تم التقدم|تم التقديم|تقدمت لهذه الوظيفة|application submitted|\\bapplied\\s+(\\d+|on|today|yesterday|just now)/i.test(topText)) {
+      if (findAppliedMarker()) {
         alreadyAppliedHit = true;
         break;
       }
 
-      easyApplyBtn = findActionElement(
-        document,
-        /easy apply|التقدم السهل|التقديم السهل|تقدم سهل/i,
-        true
-      );
+      if (getActiveApplyContainer()) break; // modal already open (resumed run)
+
+      easyApplyBtn = findEasyApply();
       if (easyApplyBtn) break;
 
       externalApplyBtn = findActionElement(
@@ -839,6 +899,13 @@ export function buildProcessCurrentJobScript(options: {
     }
 
     var resolvedJobId = currentJobIdFromUrl();
+    var alreadyOpen = getActiveApplyContainer();
+    dbg('process.detect', {
+      easyApply: !!easyApplyBtn, external: !!externalApplyBtn, applied: alreadyAppliedHit, modalOpen: !!alreadyOpen,
+      buttons: easyApplyBtn ? undefined : deepAll('button, a[href*="apply"]').filter(isVisible)
+        .map(function(b) { return cleanLabel(b.getAttribute('aria-label') || b.innerText || '').slice(0, 40); })
+        .filter(Boolean).slice(0, 15)
+    });
     var h1El = document.querySelector('h1');
     var headingTitle = normalize((h1El && h1El.innerText) || KNOWN_TITLE || '');
     var lowerTitle = headingTitle.toLowerCase();
@@ -864,7 +931,7 @@ export function buildProcessCurrentJobScript(options: {
       return;
     }
 
-    if (!easyApplyBtn) {
+    if (!easyApplyBtn && !alreadyOpen) {
       if (externalApplyBtn) {
         var extHref = externalApplyBtn.getAttribute('href') || '';
         post({
@@ -884,7 +951,7 @@ export function buildProcessCurrentJobScript(options: {
     }
 
     post({ type: 'SCRIPT_PROGRESS', message: 'جاري ضغط زر «التقدم السهل»...' });
-    clickSafely(easyApplyBtn);
+    if (!alreadyOpen) clickSafely(easyApplyBtn);
 
     var container = null;
     for (var openWait = 0; openWait < 12; openWait++) {
@@ -897,6 +964,12 @@ export function buildProcessCurrentJobScript(options: {
       container = getActiveApplyContainer();
       if (container) break;
     }
+
+    dbg('modal.wait', {
+      found: !!container, path: location.pathname,
+      dialogs: deepAll('dialog, [role="dialog"]').length,
+      interop: !!document.querySelector('#interop-outlet')
+    });
 
     if (!container) {
       post({
@@ -919,7 +992,7 @@ export function buildProcessCurrentJobScript(options: {
 
       container = getActiveApplyContainer();
       if (!container) {
-        var afterCloseText = normalize((document.body && document.body.innerText) || '');
+        var afterCloseText = cleanLabel(deepText(document.body));
         if (/تم إرسال طلبك|تم التقدم|application sent|application submitted/i.test(afterCloseText)) {
           post({
             type: 'JOB_APPLIED',
@@ -940,6 +1013,7 @@ export function buildProcessCurrentJobScript(options: {
 
       // 1. Scan unanswered questions in this step
       var unansweredFields = scanUnansweredFields(container, false);
+      dbg('form.step', { step: step, fields: unansweredFields.map(function(f) { return f.kind + ':' + f.label.slice(0, 40); }) });
       if (unansweredFields.length > 0) {
         if (!AI_ENABLED) {
           await dismissModalSafely();
@@ -980,7 +1054,7 @@ export function buildProcessCurrentJobScript(options: {
       // 2. Check for Submit button (Arabic + English)
       var submitBtn = findActionElement(
         container,
-        /submit application|إرسال الطلب|تقديم الطلب|إرسال التقديم|^إرسال$|^submit$/i,
+        /submit application|إرسال الطلب|إرسال طلب|تقديم الطلب|إرسال التقديم|^إرسال$|^submit$/i,
         false
       );
       if (submitBtn) {
@@ -997,7 +1071,9 @@ export function buildProcessCurrentJobScript(options: {
         }
 
         post({ type: 'SCRIPT_PROGRESS', message: 'جاري إرسال الطلب بسيرتك المحفوظة...' });
+        dbg('submit.click');
         clickSafely(submitBtn);
+        var confirmed = false;
 
         for (var confirmWait = 0; confirmWait < 10; confirmWait++) {
           await sleep(500);
@@ -1006,13 +1082,19 @@ export function buildProcessCurrentJobScript(options: {
             post({ type: 'SECURITY_STOP', reason: afterSec });
             return;
           }
-          var bodyNow = normalize((document.body && document.body.innerText) || '');
-          if (/تم إرسال طلبك|application sent|application submitted|تم التقدم/i.test(bodyNow)) {
+          var bodyNow = cleanLabel(deepText(document.body));
+          if (/تم إرسال طلبك|تم إرسال الطلب|application (was )?sent|application submitted/i.test(bodyNow) || findAppliedMarker()) {
+            confirmed = true;
             break;
           }
         }
 
+        dbg('submit.confirm', { confirmed: confirmed });
         await dismissModalSafely();
+        if (!confirmed) {
+          post({ type: 'JOB_MANUAL_REQUIRED', reason: 'ضغطنا إرسال ولم يظهر تأكيد — تحقق من الوظيفة يدوياً', resolvedJobId: resolvedJobId });
+          return;
+        }
         post({
           type: 'JOB_APPLIED',
           reason: aiAnswersUsedCount > 0
@@ -1098,11 +1180,15 @@ export function buildProcessCurrentJobScript(options: {
       resolvedJobId: resolvedJobId
     });
   } catch (err) {
-    await dismissModalSafely();
+    if (err && err.message === 'SAI_ABORTED') return;
+    dbg('process.error', { message: String((err && err.message) || err), stack: String((err && err.stack) || '').slice(0, 300) });
+    try { await dismissModalSafely(); } catch (e) {}
     post({
       type: 'JOB_FAILED',
       reason: 'تعذر معالجة النموذج: ' + (err && err.message ? err.message : 'خطأ غير متوقع')
     });
+  } finally {
+    clearInterval(heartbeat);
   }
 })();
 true;`;
@@ -1119,7 +1205,8 @@ export function buildFillCurrentPageFormScript(): string {
   ${SHARED_FORM_DOM_HELPERS}
 
   try {
-    var root = document.querySelector('[role="dialog"], [aria-modal="true"]') ||
+    window.__SAI_ABORT__ = false;
+    var root = deepAll('dialog[open], [role="dialog"], [aria-modal="true"]').filter(isVisible)[0] ||
       document.querySelector('form') ||
       document.querySelector('main') ||
       document.body;
@@ -1166,6 +1253,25 @@ export function buildFillCurrentPageFormScript(): string {
       summary: 'تعذر قراءة حقول الصفحة الحالية.'
     });
   }
+})();
+true;`;
+}
+
+/** Polled after navigation. Works for both full page loads and SPA pushState route changes. */
+export function buildPageProbeScript(token: string, expect: string): string {
+  return `(function() {
+  var href = location.href;
+  var expect = ${JSON.stringify(expect)};
+  var stale = window.__SAI_NAV__ === ${JSON.stringify(token)} && href === window.__SAI_NAV_FROM__;
+  var hasContent = !!document.querySelector('[componentkey], [data-job-id], a[href*="/jobs/view/"], h1, main');
+  window.ReactNativeWebView && window.ReactNativeWebView.postMessage(JSON.stringify({
+    type: 'PAGE_PROBE',
+    token: ${JSON.stringify(token)},
+    href: href,
+    stale: stale,
+    ready: document.readyState !== 'loading' && hasContent && (!expect || href.indexOf(expect) !== -1),
+    size: ((document.body && document.body.innerText) || '').length
+  }));
 })();
 true;`;
 }

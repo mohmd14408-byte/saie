@@ -1,3 +1,4 @@
+import { debugLog } from '@/lib/debugLog';
 import { FIXED_CV_SUMMARY } from '@/lib/cvProfile';
 import type { AppSettings } from '@/lib/settingsStore';
 
@@ -161,7 +162,7 @@ export function resolveKnownProfileField(
   if (/notice period|when can you start|immediately|فترة الإشعار|متى يمكنك|المباشرة|البدء/.test(lbl)) {
     if (field.kind === 'select' || field.kind === 'radio') {
       const matched = pickMatchingOption(opts, [
-        /immediate|now|0|yes|نعم|فوري|مباشرة|فوراً/i,
+        /immediate|\bnow\b|^0(\s|$)|^yes|^نعم|فوري|مباشرة|فوراً/i,
       ]);
       if (matched) return { id: field.id, canAnswer: true, value: matched };
       return null;
@@ -192,7 +193,7 @@ export function resolveKnownProfileField(
   // Saudi Nationality / Authorized to work in Saudi Arabia / Sponsorship
   if (/sponsorship|visa sponsorship|تحتاج.*كفالة|نقل كفالة/.test(lbl)) {
     if (field.kind === 'select' || field.kind === 'radio') {
-      const matched = pickMatchingOption(opts, [/^no\b|لا/i]);
+      const matched = pickMatchingOption(opts, [/^no\b|^لا(\s|$|،)/i]);
       if (matched) return { id: field.id, canAnswer: true, value: matched };
     }
   }
@@ -232,7 +233,7 @@ export function resolveKnownProfileField(
   // Relocation / Onsite / Commuting
   if (/relocate|commute|onsite|on-site|حضوري|الانتقال|الدوام من مقر/.test(lbl)) {
     if (field.kind === 'select' || field.kind === 'radio') {
-      const target = settings.willingToRelocate ? [/^yes|نعم/i] : [/^no\b|لا/i];
+      const target = settings.willingToRelocate ? [/^yes|نعم/i] : [/^no\b|^لا(\s|$|،)/i];
       const matched = pickMatchingOption(opts, target);
       if (matched) return { id: field.id, canAnswer: true, value: matched };
     }
@@ -295,11 +296,18 @@ export async function answerFormQuestionsWithAgent(params: {
     };
   }
 
+  const endpoint = getAiAgentEndpoint();
+  const startedAt = Date.now();
+  debugLog('agent', 'POST', { host: endpoint.split('/')[2], fields: remainingForAi.length });
+  if (/\/\/ais-(pre|dev)-/.test(endpoint)) {
+    debugLog('agent', 'WARNING: AI Studio preview URL, probably cookie-gated. Set EXPO_PUBLIC_AI_AGENT_URL');
+  }
+
   try {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 22000);
+    const timeout = setTimeout(() => controller.abort(), 30000);
 
-    const response = await fetch(getAiAgentEndpoint(), {
+    const response = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: controller.signal,
@@ -322,13 +330,22 @@ export async function answerFormQuestionsWithAgent(params: {
       }),
     });
 
+    const contentType = response.headers.get('content-type') || '';
+    const raw = await response.text();
     clearTimeout(timeout);
+    debugLog('agent', 'response', {
+      status: response.status,
+      contentType,
+      ms: Date.now() - startedAt,
+      finalPath: (response.url || '').split('?')[0].slice(-60),
+    });
 
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status}`);
+    if (!response.ok || !contentType.includes('json')) {
+      debugLog('agent', 'not a JSON API reply', raw.slice(0, 150));
+      throw new Error(`HTTP ${response.status} ${contentType}`);
     }
 
-    const data = (await response.json()) as {
+    const data = JSON.parse(raw) as {
       answers?: FormQuestionAnswer[];
     };
 
@@ -356,7 +373,8 @@ export async function answerFormQuestionsWithAgent(params: {
       answers: fields.map((f) => resolvedMap.get(f.id)!),
       source: resolvedMap.size === remainingForAi.length ? 'gemini' : 'hybrid',
     };
-  } catch {
+  } catch (error) {
+    debugLog('agent', 'FAILED', { error: String(error), ms: Date.now() - startedAt });
     // Graceful fallback: return any locally-resolved answers and mark AI-needed ones clearly
     for (const f of remainingForAi) {
       resolvedMap.set(f.id, {

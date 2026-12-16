@@ -87,7 +87,14 @@ const COMPANY_SIZE_PROMPT_MAP: Record<string, string> = {
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '4mb' }));
+  const defaultJsonParser = express.json({ limit: '4mb' });
+  app.use((req, res, next) => {
+    if (req.path === '/api/incoming-fixes/upload') {
+      next();
+      return;
+    }
+    defaultJsonParser(req, res, next);
+  });
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
@@ -165,6 +172,161 @@ async function startServer() {
       res.send(buffer);
     } catch {
       res.status(500).json({ error: 'تعذر تجهيز ملف مشروع Expo للتحميل.' });
+    }
+  });
+
+  // Incoming user-uploaded fix archives (.zip / .patch / .diff) strictly confined to incoming-fixes/
+  const INCOMING_FIXES_DIR = path.resolve(__dirname, 'incoming-fixes');
+  const ALLOWED_FIX_EXTS = new Set([
+    '.zip',
+    '.patch',
+    '.diff',
+    '.txt',
+    '.ts',
+    '.tsx',
+    '.js',
+    '.json',
+    '.md',
+  ]);
+
+  function sanitizeIncomingFilename(rawName: string): string {
+    const base = path.basename(String(rawName || '').trim());
+    const cleaned = base.replace(/[^a-zA-Z0-9._-]/g, '_');
+    return cleaned.slice(0, 120);
+  }
+
+  app.get('/api/incoming-fixes', async (_req, res) => {
+    try {
+      await fs.mkdir(INCOMING_FIXES_DIR, { recursive: true });
+      const entries = await fs.readdir(INCOMING_FIXES_DIR, { withFileTypes: true });
+      const items: Array<{ name: string; sizeBytes: number; updatedAt: string }> = [];
+      for (const entry of entries) {
+        if (!entry.isFile()) continue;
+        const full = path.resolve(INCOMING_FIXES_DIR, entry.name);
+        if (!full.startsWith(INCOMING_FIXES_DIR + path.sep)) continue;
+        const stat = await fs.stat(full);
+        items.push({
+          name: entry.name,
+          sizeBytes: stat.size,
+          updatedAt: stat.mtime.toISOString(),
+        });
+      }
+      items.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      res.json({ files: items });
+    } catch {
+      res.status(500).json({ error: 'تعذر قراءة قائمة الملفات المرفوعة.' });
+    }
+  });
+
+  app.post(
+    '/api/incoming-fixes/upload',
+    express.json({ limit: '25mb' }),
+    async (req, res) => {
+      try {
+        const rawFilename = req.body?.filename;
+        const base64 = req.body?.base64;
+
+        if (typeof rawFilename !== 'string' || typeof base64 !== 'string' || !base64) {
+          res.status(400).json({ error: 'اسم الملف أو محتواه غير صالح.' });
+          return;
+        }
+
+        const safeName = sanitizeIncomingFilename(rawFilename);
+        const ext = path.extname(safeName).toLowerCase();
+        if (!safeName || !ALLOWED_FIX_EXTS.has(ext)) {
+          res.status(400).json({
+            error: 'صيغة الملف غير مدعومة. الصيغ المدعومة: .zip و .patch و .diff و .txt و .ts و .tsx و .json',
+          });
+          return;
+        }
+
+        const buffer = Buffer.from(base64, 'base64');
+        if (buffer.length === 0 || buffer.length > 20 * 1024 * 1024) {
+          res.status(400).json({ error: 'حجم الملف يجب أن يكون أقل من 20 ميغابايت.' });
+          return;
+        }
+
+        await fs.mkdir(INCOMING_FIXES_DIR, { recursive: true });
+        const targetPath = path.resolve(INCOMING_FIXES_DIR, safeName);
+        if (!targetPath.startsWith(INCOMING_FIXES_DIR + path.sep)) {
+          res.status(400).json({ error: 'مسار الملف غير مسموح.' });
+          return;
+        }
+
+        await fs.writeFile(targetPath, buffer);
+
+        const extractedFiles: string[] = [];
+        if (ext === '.zip') {
+          const zip = await JSZip.loadAsync(buffer);
+          const folderName = safeName.replace(/\.zip$/i, '') || 'archive';
+          const extractRoot = path.resolve(INCOMING_FIXES_DIR, 'extracted', folderName);
+          if (!extractRoot.startsWith(INCOMING_FIXES_DIR + path.sep)) {
+            res.status(400).json({ error: 'مسار فك الضغط غير مسموح.' });
+            return;
+          }
+          await fs.rm(extractRoot, { recursive: true, force: true });
+          await fs.mkdir(extractRoot, { recursive: true });
+
+          const zipEntries = Object.values(zip.files);
+          for (const entry of zipEntries) {
+            if (entry.dir) continue;
+            const norm = entry.name.replace(/\\/g, '/');
+            if (
+              norm.includes('..') ||
+              norm.startsWith('/') ||
+              norm.startsWith('__MACOSX/') ||
+              norm.includes('/node_modules/') ||
+              norm.includes('/.git/')
+            ) {
+              continue;
+            }
+            const outFile = path.resolve(extractRoot, norm);
+            if (!outFile.startsWith(extractRoot + path.sep)) continue;
+            await fs.mkdir(path.dirname(outFile), { recursive: true });
+            const contentBuf = await entry.async('nodebuffer');
+            await fs.writeFile(outFile, contentBuf);
+            extractedFiles.push(norm);
+            if (extractedFiles.length >= 200) break;
+          }
+        }
+
+        res.json({
+          ok: true,
+          filename: safeName,
+          sizeBytes: buffer.length,
+          extractedCount: extractedFiles.length,
+          extractedFiles: extractedFiles.slice(0, 30),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'تعذر حفظ الملف المرفوع.';
+        res.status(500).json({ error: msg });
+      }
+    }
+  );
+
+  app.delete('/api/incoming-fixes/:filename', async (req, res) => {
+    try {
+      const safeName = sanitizeIncomingFilename(req.params.filename);
+      if (!safeName) {
+        res.status(400).json({ error: 'اسم ملف غير صالح.' });
+        return;
+      }
+      const targetPath = path.resolve(INCOMING_FIXES_DIR, safeName);
+      if (!targetPath.startsWith(INCOMING_FIXES_DIR + path.sep)) {
+        res.status(400).json({ error: 'مسار غير مسموح.' });
+        return;
+      }
+      await fs.rm(targetPath, { force: true });
+      if (safeName.toLowerCase().endsWith('.zip')) {
+        const folderName = safeName.replace(/\.zip$/i, '');
+        const extractRoot = path.resolve(INCOMING_FIXES_DIR, 'extracted', folderName);
+        if (extractRoot.startsWith(INCOMING_FIXES_DIR + path.sep)) {
+          await fs.rm(extractRoot, { recursive: true, force: true });
+        }
+      }
+      res.json({ ok: true });
+    } catch {
+      res.status(500).json({ error: 'تعذر حذف الملف.' });
     }
   });
 

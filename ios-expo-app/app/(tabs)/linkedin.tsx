@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Pressable,
@@ -8,6 +8,8 @@ import {
 } from 'react-native';
 import { useTranslation } from 'react-i18next';
 import { WebView, type WebViewNavigation } from 'react-native-webview';
+import { DebugLogPanel } from '@/components/DebugLogPanel';
+import { debugLog } from '@/lib/debugLog';
 import { SessionStatusBar } from '@/components/SessionStatusBar';
 import {
   detectSessionStateFromUrl,
@@ -28,6 +30,7 @@ const INITIAL_WEBVIEW_SOURCE = { uri: LINKEDIN_URLS.login };
  */
 export default function LinkedInScreen() {
   const { t } = useTranslation();
+  const [showLog, setShowLog] = useState(false);
   const webViewRef = useRef<WebView | null>(null);
 
   const {
@@ -141,6 +144,10 @@ export default function LinkedInScreen() {
             </Pressable>
           )}
 
+          <Pressable onPress={() => setShowLog((v) => !v)} style={styles.actionButton}>
+            <Text style={styles.actionButtonText}>السجل</Text>
+          </Pressable>
+
           <Pressable
             onPress={() => navigateOrReloadUrl(LINKEDIN_URLS.jobs)}
             style={styles.actionButton}
@@ -170,6 +177,8 @@ export default function LinkedInScreen() {
         </View>
       </View>
 
+      {showLog && <DebugLogPanel />}
+
       {/* Persistent Native iOS WKWebView */}
       <View style={styles.webViewWrapper}>
         <WebView
@@ -186,6 +195,12 @@ export default function LinkedInScreen() {
             if (event.nativeEvent?.url) {
               handleWebViewLoadEnd(event.nativeEvent.url);
             }
+          }}
+          onError={(e) => debugLog('webview.error', e.nativeEvent.description)}
+          onHttpError={(e) => debugLog('webview.http', String(e.nativeEvent.statusCode))}
+          onContentProcessDidTerminate={() => {
+            debugLog('webview', 'content process terminated — reloading');
+            webViewRef.current?.reload();
           }}
           onMessage={(event) => {
             if (event.nativeEvent?.data) {

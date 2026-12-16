@@ -11,6 +11,8 @@ jobs:
     runs-on: macos-15
     permissions:
       contents: write
+    env:
+      EXPO_PUBLIC_AI_AGENT_URL: ${{ vars.EXPO_PUBLIC_AI_AGENT_URL }}
 
     steps:
       - name: Checkout repository

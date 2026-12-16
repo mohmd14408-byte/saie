@@ -10,6 +10,7 @@ import {
   buildExtractJobsScript,
   buildFillCurrentPageFormScript,
   buildLinkedInEasyApplySearchUrl,
+  buildPageProbeScript,
   buildProcessCurrentJobScript,
   pickRandomDelaySeconds,
 } from '@/lib/linkedinApplyScript';
@@ -66,7 +67,9 @@ describe('apply script, AI Form Agent & settings helpers', () => {
   it('generates syntactically valid injected WebView scripts including AI Form Agent bridge', () => {
     const extractJs = buildExtractJobsScript('الرياض');
     const clickJs = buildClickCardIndexScript(0);
+    const probeJs = buildPageProbeScript('nav_1', '123456');
     const processJs = buildProcessCurrentJobScript({
+      runId: 'run_test_1',
       dryRun: false,
       aiFormAgentEnabled: true,
       excludedKeywords: ['Senior', 'مبيعات'],
@@ -77,6 +80,7 @@ describe('apply script, AI Form Agent & settings helpers', () => {
 
     expect(() => new Function(extractJs)).not.toThrow();
     expect(() => new Function(clickJs)).not.toThrow();
+    expect(() => new Function(probeJs)).not.toThrow();
     expect(() => new Function(processJs)).not.toThrow();
     expect(() => new Function(fillPageJs)).not.toThrow();
     expect(processJs).toContain('FORM_QUESTIONS_REQUEST');

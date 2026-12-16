@@ -19,12 +19,14 @@ import {
   type DailySummaryStats,
 } from '@/db/client';
 import type { ApplicationRow } from '@/db/schema';
+import { debugLog } from '@/lib/debugLog';
 import { answerFormQuestionsWithAgent } from '@/lib/formAgentClient';
 import {
   buildClickCardIndexScript,
   buildExtractJobsScript,
   buildFillCurrentPageFormScript,
   buildLinkedInEasyApplySearchUrl,
+  buildPageProbeScript,
   buildProcessCurrentJobScript,
   pickRandomDelaySeconds,
   type DiscoveredJob,
@@ -122,6 +124,12 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
   const autoLaunchTriggeredRef = useRef<boolean>(false);
   const shortcutsLaunchPendingRef = useRef<boolean>(false);
   const settingsLoadedRef = useRef<boolean>(false);
+  const probeResolverRef = useRef<
+    ((msg: Extract<ScriptBridgeMessage, { type: 'PAGE_PROBE' }>) => void) | null
+  >(null);
+  const activeRunIdRef = useRef<string | null>(null);
+  const lastHeartbeatRef = useRef<number>(0);
+  const submitClickedRef = useRef<boolean>(false);
 
   const refreshData = useCallback(async () => {
     try {
@@ -173,6 +181,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
 
   const handleWebViewLoadEnd = useCallback((url: string) => {
     if (!url || url === 'about:blank') return;
+    debugLog('webview.loadEnd', url.slice(0, 160));
     const resolver = pendingLoadResolverRef.current;
     if (resolver) {
       pendingLoadResolverRef.current = null;
@@ -184,6 +193,26 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
     try {
       const msg = JSON.parse(rawData) as ScriptBridgeMessage;
 
+      if (msg.type === 'PAGE_PROBE') {
+        probeResolverRef.current?.(msg);
+        return;
+      }
+
+      // Drop messages from an older, abandoned script run
+      if ('runId' in msg && msg.runId && msg.runId !== activeRunIdRef.current) return;
+      lastHeartbeatRef.current = Date.now();
+      if (msg.type === 'SCRIPT_HEARTBEAT') return;
+
+      if (msg.type === 'SCRIPT_DEBUG') {
+        if (msg.step === 'submit.click') submitClickedRef.current = true;
+        debugLog('page', msg.step, msg.data);
+        return;
+      }
+
+      if (msg.type !== 'FORM_QUESTIONS_REQUEST') {
+        debugLog('bridge', msg.type, 'reason' in msg ? msg.reason : undefined);
+      }
+
       if (msg.type === 'SCRIPT_PROGRESS') {
         setStatusMessage(msg.message);
         return;
@@ -191,6 +220,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
 
       // 2-way AI Form Agent bridge: answer questions and resolve directly inside the live WebView!
       if (msg.type === 'FORM_QUESTIONS_REQUEST') {
+        debugLog('bridge', 'FORM_QUESTIONS_REQUEST', { id: msg.requestId, fields: msg.fields.length });
         setStatusMessage(
           `الوكيل الذكي يجيب على ${msg.fields.length} أسئلة من سيرتك الذاتية...`
         );
@@ -201,6 +231,11 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
           settings: settingsRef.current,
         })
           .then((result) => {
+            debugLog('agent', 'reply -> inject', {
+              source: result.source,
+              canAnswer: result.answers.filter((a) => a.canAnswer).length,
+              total: result.answers.length,
+            });
             if (result.errorNote) {
               setStatusMessage(result.errorNote);
             }
@@ -229,62 +264,97 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         pendingMsgResolverRef.current = null;
         resolver(msg);
       }
-    } catch {
-      // Ignore unrelated WebView messages
+    } catch (error) {
+      debugLog('bridge', 'bad message', String(error));
     }
   }, []);
 
-  const waitForNavigation = useCallback((targetUrl: string, timeoutMs = 25000) => {
-    return new Promise<string>((resolve, reject) => {
-      const driver = driverRef.current;
-      if (!driver) {
-        reject(new Error('شاشة لنكد إن غير جاهزة بعد'));
-        return;
-      }
+  const waitForNavigation = useCallback(async (targetUrl: string, expect = '', timeoutMs = 30000) => {
+    const driver = driverRef.current;
+    if (!driver) throw new Error('شاشة لنكد إن غير جاهزة بعد');
 
-      let settled = false;
-      const finish = (loadedUrl: string) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        pendingLoadResolverRef.current = null;
-        setTimeout(() => resolve(loadedUrl), 1200);
-      };
+    const token = `nav_${Date.now()}`;
+    debugLog('nav', 'go', targetUrl.slice(0, 160));
+    // Mark the current document so it cannot be mistaken for the destination
+    driver.inject(
+      `window.__SAI_NAV__=${JSON.stringify(token)};window.__SAI_NAV_FROM__=location.href;window.location.assign(${JSON.stringify(targetUrl)});true;`
+    );
 
-      const timer = setTimeout(() => finish(targetUrl), timeoutMs);
-
-      pendingLoadResolverRef.current = (loadedUrl: string) => {
-        finish(loadedUrl);
-      };
-
-      driver.navigate(targetUrl);
-    });
-  }, []);
-
-  const runInjectedScript = useCallback(
-    (script: string, timeoutMs = 75000) => {
-      return new Promise<ScriptBridgeMessage>((resolve) => {
-        const driver = driverRef.current;
-        if (!driver) {
-          resolve({
-            type: 'JOB_FAILED',
-            reason: 'شاشة لنكد إن غير جاهزة',
-          });
-          return;
-        }
-        const timer = setTimeout(() => {
-          pendingMsgResolverRef.current = null;
-          resolve({
-            type: 'JOB_FAILED',
-            reason: 'انتهى وقت انتظار استجابة الصفحة',
-          });
-        }, timeoutMs);
-
-        pendingMsgResolverRef.current = (msg: ScriptBridgeMessage) => {
+    const deadline = Date.now() + timeoutMs;
+    let lastSize = -1;
+    let stable = 0;
+    while (Date.now() < deadline && !abortFlagRef.current) {
+      await new Promise((r) => setTimeout(r, 900));
+      const probe = await new Promise<Extract<ScriptBridgeMessage, { type: 'PAGE_PROBE' }> | null>((resolve) => {
+        const timer = setTimeout(() => resolve(null), 1500);
+        probeResolverRef.current = (msg) => {
+          if (msg.token !== token) return;
           clearTimeout(timer);
           resolve(msg);
         };
+        driverRef.current?.inject(buildPageProbeScript(token, expect));
+      });
+      probeResolverRef.current = null;
+      if (!probe || probe.stale || !probe.ready) {
+        stable = 0;
+        continue;
+      }
+      stable = Math.abs(probe.size - lastSize) < 200 ? stable + 1 : 0;
+      lastSize = probe.size;
+      if (stable >= 2) {
+        debugLog('nav', 'ready', probe.href.slice(0, 160));
+        return probe.href;
+      }
+    }
+    debugLog('nav', 'TIMEOUT: page never became ready', { expect });
+    return '';
+  }, []);
 
+  const runInjectedScript = useCallback(
+    (script: string, idleMs = 45000, runId: string | null = null) => {
+      return new Promise<ScriptBridgeMessage>((resolve) => {
+        const driver = driverRef.current;
+        if (!driver) {
+          resolve({ type: 'JOB_FAILED', reason: 'شاشة لنكد إن غير جاهزة' });
+          return;
+        }
+        activeRunIdRef.current = runId;
+        submitClickedRef.current = false;
+        lastHeartbeatRef.current = Date.now();
+        let resumes = 0;
+
+        const finish = (msg: ScriptBridgeMessage) => {
+          clearInterval(watchdog);
+          pendingMsgResolverRef.current = null;
+          activeRunIdRef.current = null;
+          resolve(msg);
+        };
+
+        // Inactivity watchdog: a long multi-step form is fine as long as the page script is alive
+        const startedAt = Date.now();
+        const watchdog = setInterval(() => {
+          const silent = Date.now() - lastHeartbeatRef.current;
+          if (abortFlagRef.current) {
+            finish({ type: 'JOB_SKIPPED', reason: 'تم إيقاف الدفعة' });
+          } else if (runId && silent > 10000 && resumes < 2) {
+            // Heartbeat lost: a full page load destroyed the script (e.g. Easy Apply opened /apply/)
+            if (submitClickedRef.current) {
+              finish({ type: 'JOB_MANUAL_REQUIRED', reason: 'انتقلت الصفحة بعد الإرسال — تحقق يدوياً' });
+              return;
+            }
+            resumes += 1;
+            lastHeartbeatRef.current = Date.now();
+            debugLog('run', 'script lost, re-inject', { attempt: resumes });
+            driverRef.current?.inject(`window.__SAI_RUN__ = null; true;`);
+            driverRef.current?.inject(script);
+          } else if (silent > idleMs || Date.now() - startedAt > 240000) {
+            debugLog('run', 'TIMEOUT', { silent });
+            driverRef.current?.inject('window.__SAI_ABORT__ = true; true;');
+            finish({ type: 'JOB_FAILED', reason: 'انتهى وقت انتظار استجابة الصفحة' });
+          }
+        }, 1000);
+
+        pendingMsgResolverRef.current = finish;
         driver.inject(script);
       });
     },
@@ -305,6 +375,9 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
   const stopBatch = useCallback((reason?: string) => {
     abortFlagRef.current = true;
     runningRef.current = false;
+    // Stop the script inside the page too, otherwise it can still press Submit
+    driverRef.current?.inject('window.__SAI_ABORT__ = true; true;');
+    debugLog('run', 'stop', reason);
     pendingLoadResolverRef.current = null;
     pendingMsgResolverRef.current = null;
     setCountdownSeconds(0);
@@ -370,25 +443,22 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
       setCurrentJobTitle(`${job.title} — ${job.company}`);
       setPhase('processing');
 
-      if (job.jobUrl) {
-        setStatusMessage('جاري الانتقال لصفحة الوظيفة...');
-        await waitForNavigation(job.jobUrl);
-      } else if (typeof job.cardIndex === 'number') {
-        if (searchUrlForFallback) {
-          await waitForNavigation(searchUrlForFallback);
-          await runInjectedScript(
-            buildExtractJobsScript(currentSettings.city),
-            20000
-          );
-        }
-        setStatusMessage('جاري فتح بطاقة الوظيفة...');
-        driverRef.current?.inject(buildClickCardIndexScript(job.cardIndex));
-        await new Promise((r) => setTimeout(r, 2500));
-      } else {
-        return {
-          type: 'JOB_FAILED',
-          reason: 'لم يتم العثور على رابط مباشر للوظيفة',
-        };
+      debugLog('job', 'open', { id: job.jobExternalId, title: job.title.slice(0, 60) });
+      if (!job.jobUrl) {
+        return { type: 'JOB_FAILED', reason: 'لم يتم العثور على رابط مباشر للوظيفة' };
+      }
+      setStatusMessage('جاري الانتقال لصفحة الوظيفة...');
+      // Prefer the search-results pane: the bare /jobs/view/ page may show an inert Easy Apply button
+      const id = job.jobExternalId;
+      let arrived = '';
+      if (searchUrlForFallback && /^\d+$/.test(id)) {
+        arrived = await waitForNavigation(`${searchUrlForFallback.replace('/jobs/search/', '/jobs/search-results/')}&currentJobId=${id}`, id, 15000);
+      }
+      if (!arrived) {
+        arrived = await waitForNavigation(job.jobUrl, /^\d+$/.test(id) ? id : '');
+      }
+      if (!arrived) {
+        return { type: 'JOB_FAILED', reason: 'لم تكتمل صفحة الوظيفة — راجع سجل التشخيص' };
       }
 
       if (abortFlagRef.current) {
@@ -398,7 +468,9 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
       const excludedKeywords = parseExcludedKeywords(
         currentSettings.excludedKeywordsText
       );
+      const runId = `run_${Date.now()}`;
       const script = buildProcessCurrentJobScript({
+        runId,
         dryRun: currentSettings.dryRunMode,
         aiFormAgentEnabled: currentSettings.aiFormAgentEnabled,
         excludedKeywords,
@@ -406,7 +478,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         knownCompany: job.company,
       });
 
-      return runInjectedScript(script, 80000);
+      return runInjectedScript(script, 45000, runId);
     },
     [runInjectedScript, waitForNavigation]
   );
@@ -556,7 +628,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         const outcome = await processJobItem(
           job,
           activeSettings,
-          idx > 0 ? searchUrl : undefined
+          searchUrl
         );
 
         const finalJobId =

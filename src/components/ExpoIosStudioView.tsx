@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -16,12 +16,20 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Smartphone,
+  Trash2,
+  Upload,
 } from 'lucide-react';
 
 interface ExpoProjectFile {
   path: string;
   content: string;
   sizeBytes: number;
+}
+
+interface IncomingFixItem {
+  name: string;
+  sizeBytes: number;
+  updatedAt: string;
 }
 
 type SimTab = 'home' | 'linkedin' | 'history' | 'cv' | 'settings';
@@ -34,9 +42,35 @@ export function ExpoIosStudioView() {
   const [filesError, setFilesError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
-  // Interactive Step-1 iOS Simulator state
+  // Incoming fix (.zip / .patch) uploader state
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [uploadedFixes, setUploadedFixes] = useState<IncomingFixItem[]>([]);
+  const [uploadingFix, setUploadingFix] = useState(false);
+  const [uploadFeedback, setUploadFeedback] = useState<{
+    type: 'ok' | 'err';
+    text: string;
+  } | null>(null);
+
+  // Interactive iOS Simulator state
   const [simTab, setSimTab] = useState<SimTab>('linkedin');
   const [simSession, setSimSession] = useState<SimSession>('logged_out');
+
+  const refreshUploadedFixes = async () => {
+    try {
+      const res = await fetch('/api/incoming-fixes');
+      if (!res.ok) return;
+      const data = await res.json();
+      if (Array.isArray(data?.files)) {
+        setUploadedFixes(data.files);
+      }
+    } catch {
+      // Ignore refresh failure
+    }
+  };
+
+  useEffect(() => {
+    refreshUploadedFixes();
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -107,6 +141,71 @@ export function ExpoIosStudioView() {
     }
   };
 
+  const handleUploadFixFiles = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    setUploadingFix(true);
+    setUploadFeedback(null);
+
+    try {
+      const results: string[] = [];
+      for (const file of Array.from(fileList)) {
+        const buffer = await file.arrayBuffer();
+        const bytes = new Uint8Array(buffer);
+        let binary = '';
+        const chunkSize = 0x8000;
+        for (let i = 0; i < bytes.length; i += chunkSize) {
+          binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+        }
+        const base64 = btoa(binary);
+
+        const res = await fetch('/api/incoming-fixes/upload', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            filename: file.name,
+            base64,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data?.error || `فشل رفع ${file.name}`);
+        }
+        results.push(
+          data.extractedCount > 0
+            ? `${data.filename} (تم فك ${data.extractedCount} ملف)`
+            : data.filename
+        );
+      }
+
+      await refreshUploadedFixes();
+      setUploadFeedback({
+        type: 'ok',
+        text: `تم رفع وحفظ: ${results.join(' + ')} — أرسل لي الآن في الشات «رفعت الملفات» وسأراجعها وأطبّقها فوراً!`,
+      });
+    } catch (err) {
+      setUploadFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'تعذر رفع الملف.',
+      });
+    } finally {
+      setUploadingFix(false);
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
+      }
+    }
+  };
+
+  const handleDeleteFixFile = async (name: string) => {
+    try {
+      await fetch(`/api/incoming-fixes/${encodeURIComponent(name)}`, {
+        method: 'DELETE',
+      });
+      await refreshUploadedFixes();
+    } catch {
+      // Ignore delete error
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* Hero Header + Single Primary Download CTA */}
@@ -170,6 +269,87 @@ export function ExpoIosStudioView() {
             </p>
           </div>
         </div>
+      </section>
+
+      {/* Incoming Fix Uploader (.zip & .patch) */}
+      <section className="bg-white dark:bg-slate-900 border-2 border-dashed border-emerald-300 dark:border-emerald-800 rounded-2xl p-5 space-y-3.5">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <div className="space-y-1">
+            <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+              <Upload className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+              <span>رفع ملفات الإصلاح (ZIP أو Patch)</span>
+            </h2>
+            <p className="text-xs text-slate-600 dark:text-slate-400">
+              اختر ملف <span className="font-mono">.zip</span> و/أو ملف{' '}
+              <span className="font-mono">.patch</span> من جهازك ليُحفظ مباشرة في مساحة العمل وأقرأه وأطبّقه لك فوراً.
+            </p>
+          </div>
+
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            accept=".zip,.patch,.diff,.txt,.ts,.tsx,.js,.json,.md"
+            onChange={(e) => handleUploadFixFiles(e.target.files)}
+            className="hidden"
+          />
+
+          <button
+            type="button"
+            disabled={uploadingFix}
+            onClick={() => fileInputRef.current?.click()}
+            className="min-h-[44px] inline-flex items-center justify-center gap-2 px-5 rounded-xl bg-slate-900 dark:bg-emerald-600 hover:bg-slate-800 dark:hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Upload className="w-4 h-4" />
+            <span>{uploadingFix ? 'جاري الرفع والحفظ...' : 'اختر ملفات ZIP / Patch للرفع'}</span>
+          </button>
+        </div>
+
+        {uploadFeedback && (
+          <div
+            className={`rounded-xl px-3.5 py-2.5 text-xs font-semibold border ${
+              uploadFeedback.type === 'ok'
+                ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300'
+                : 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-300'
+            }`}
+          >
+            {uploadFeedback.text}
+          </div>
+        )}
+
+        {uploadedFixes.length > 0 && (
+          <div className="space-y-1.5 pt-1">
+            <div className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
+              الملفات المحفوظة حالياً في مساحة العمل ({uploadedFixes.length}):
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {uploadedFixes.map((item) => (
+                <div
+                  key={item.name}
+                  className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700"
+                >
+                  <div className="min-w-0 flex items-center gap-2" dir="ltr">
+                    <FileCode2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <span className="text-xs font-mono text-slate-800 dark:text-slate-200 truncate">
+                      {item.name}
+                    </span>
+                    <span className="text-[10px] font-mono text-slate-500 shrink-0">
+                      ({Math.max(1, Math.round(item.sizeBytes / 1024))} KB)
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteFixFile(item.name)}
+                    aria-label={`حذف ${item.name}`}
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </section>
 
       {/* Main 2-Column Interactive Workspace: iOS Step 1 Simulator + Live File Explorer */}
