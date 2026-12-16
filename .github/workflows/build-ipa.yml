@@ -31,12 +31,12 @@ jobs:
           xcodebuild -version
 
       - name: Install JavaScript dependencies
+        run: npm ci
+
+      - name: Verify JS bundle with Expo Export (iOS)
         run: |
-          if [ -f package-lock.json ]; then
-            npm ci --legacy-peer-deps || npm install --legacy-peer-deps
-          else
-            npm install --legacy-peer-deps
-          fi
+          npx expo export --platform ios
+          rm -rf dist
 
       - name: Prebuild native iOS project
         run: npx expo prebuild --platform ios --clean --no-install

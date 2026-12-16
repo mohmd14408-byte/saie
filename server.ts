@@ -95,7 +95,7 @@ async function startServer() {
 
   // Read-only Expo iOS project explorer & 1-click ZIP packager (strictly confined to ios-expo-app/)
   const EXPO_PROJECT_DIR = path.resolve(__dirname, 'ios-expo-app');
-  const EXPO_IGNORED_DIRS = new Set(['node_modules', '.expo', '.git', 'ios', 'android']);
+  const EXPO_IGNORED_DIRS = new Set(['node_modules', '.expo', '.git', 'ios', 'android', 'dist']);
 
   async function collectExpoProjectFiles(
     currentDir: string,

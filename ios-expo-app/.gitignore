@@ -12,6 +12,7 @@ node_modules/
 .env.*.local
 
 # Build outputs & OS files
+dist/
 Payload/
 *.ipa
 *.log

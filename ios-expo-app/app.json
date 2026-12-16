@@ -13,7 +13,9 @@
       "infoPlist": {
         "CFBundleDisplayName": "سعي",
         "CFBundleDevelopmentRegion": "ar",
-        "CFBundleLocalizations": ["ar"],
+        "CFBundleLocalizations": [
+          "ar"
+        ],
         "ITSAppUsesNonExemptEncryption": false
       }
     },
@@ -33,7 +35,8 @@
           "backgroundColor": "#0f172a"
         }
       ],
-      "expo-notifications"
+      "expo-notifications",
+      "expo-asset"
     ],
     "experiments": {
       "typedRoutes": true
