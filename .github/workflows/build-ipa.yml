@@ -9,6 +9,8 @@ on:
 jobs:
   build-ios-ipa:
     runs-on: macos-15
+    permissions:
+      contents: write
     defaults:
       run:
         working-directory: ios-expo-app
@@ -85,9 +87,20 @@ jobs:
           cp -R "$APP_PATH" Payload/
           zip -r -y sai.ipa Payload
 
-      - name: Upload sai.ipa artifact
+      - name: Publish sai.ipa to GitHub Releases (no artifact quota limit)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="build-${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" sai.ipa \
+            --title "سعي iOS — بناء #${GITHUB_RUN_NUMBER}" \
+            --notes "ملف sai.ipa غير الموقّع جاهز للتحميل مباشرة من صفحة Releases."
+
+      - name: Upload sai.ipa artifact (optional)
         uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: sai-ipa
           path: ios-expo-app/sai.ipa
+          retention-days: 3
           if-no-files-found: error
