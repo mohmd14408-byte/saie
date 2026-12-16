@@ -1,0 +1,7 @@
+{
+  "name": "touch-synth",
+  "version": "1.0.0",
+  "description": "Local Expo module wrapping Gladimore/TouchSynth for iOS WKWebView isTrusted testing",
+  "main": "src/index.ts",
+  "private": true
+}

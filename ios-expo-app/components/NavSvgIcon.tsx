@@ -1,7 +1,7 @@
 import React from 'react';
 import Svg, { Circle, Path, Rect } from 'react-native-svg';
 
-export type NavIconName = 'home' | 'linkedin' | 'history' | 'cv' | 'settings';
+export type NavIconName = 'home' | 'linkedin' | 'history' | 'cv' | 'settings' | 'test';
 
 interface NavSvgIconProps {
   name: NavIconName;
@@ -86,6 +86,13 @@ export function NavSvgIcon({ name, color, size = 22 }: NavSvgIconProps) {
             strokeLinecap="round"
             strokeLinejoin="round"
           />
+        </Svg>
+      );
+    case 'test':
+      return (
+        <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+          <Circle cx={12} cy={12} r={8} stroke={color} strokeWidth={1.8} />
+          <Circle cx={12} cy={12} r={3} stroke={color} strokeWidth={1.8} />
         </Svg>
       );
   }
