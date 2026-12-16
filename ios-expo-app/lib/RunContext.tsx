@@ -19,8 +19,11 @@ import {
   type DailySummaryStats,
 } from '@/db/client';
 import type { ApplicationRow } from '@/db/schema';
+import { answerFormQuestionsWithAgent } from '@/lib/formAgentClient';
 import {
+  buildClickCardIndexScript,
   buildExtractJobsScript,
+  buildFillCurrentPageFormScript,
   buildLinkedInEasyApplySearchUrl,
   buildProcessCurrentJobScript,
   pickRandomDelaySeconds,
@@ -71,11 +74,14 @@ interface RunContextValue {
   processedInBatch: number;
   batchTarget: number;
   countdownSeconds: number;
+  isFillingManualForm: boolean;
   registerWebViewDriver: (driver: WebViewDriver | null) => void;
   handleWebViewMessage: (rawData: string) => void;
   handleWebViewLoadEnd: (url: string) => void;
   startBatch: () => Promise<void>;
   retrySingleJob: (row: ApplicationRow) => Promise<void>;
+  openJobManually: (jobUrl: string) => Promise<void>;
+  fillCurrentPageWithAi: () => Promise<void>;
   stopBatch: (reason?: string) => void;
 }
 
@@ -103,8 +109,10 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
   const [processedInBatch, setProcessedInBatch] = useState(0);
   const [batchTarget, setBatchTarget] = useState(DEFAULT_SETTINGS.dailyLimit);
   const [countdownSeconds, setCountdownSeconds] = useState(0);
+  const [isFillingManualForm, setIsFillingManualForm] = useState(false);
 
   const driverRef = useRef<WebViewDriver | null>(null);
+  const settingsRef = useRef<AppSettings>(DEFAULT_SETTINGS);
   const abortFlagRef = useRef<boolean>(false);
   const runningRef = useRef<boolean>(false);
   const pendingLoadResolverRef = useRef<((url: string) => void) | null>(null);
@@ -130,6 +138,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     loadSettings().then((loaded) => {
+      settingsRef.current = loaded;
       setSettings(loaded);
       setBatchTarget(loaded.dailyLimit);
       settingsLoadedRef.current = true;
@@ -153,6 +162,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
 
   const updateSettings = useCallback(async (next: AppSettings) => {
     await saveSettings(next);
+    settingsRef.current = next;
     setSettings(next);
     setBatchTarget(next.dailyLimit);
   }, []);
@@ -162,6 +172,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const handleWebViewLoadEnd = useCallback((url: string) => {
+    if (!url || url === 'about:blank') return;
     const resolver = pendingLoadResolverRef.current;
     if (resolver) {
       pendingLoadResolverRef.current = null;
@@ -172,6 +183,47 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
   const handleWebViewMessage = useCallback((rawData: string) => {
     try {
       const msg = JSON.parse(rawData) as ScriptBridgeMessage;
+
+      if (msg.type === 'SCRIPT_PROGRESS') {
+        setStatusMessage(msg.message);
+        return;
+      }
+
+      // 2-way AI Form Agent bridge: answer questions and resolve directly inside the live WebView!
+      if (msg.type === 'FORM_QUESTIONS_REQUEST') {
+        setStatusMessage(
+          `الوكيل الذكي يجيب على ${msg.fields.length} أسئلة من سيرتك الذاتية...`
+        );
+        answerFormQuestionsWithAgent({
+          jobTitle: msg.jobTitle,
+          company: msg.company,
+          fields: msg.fields,
+          settings: settingsRef.current,
+        })
+          .then((result) => {
+            if (result.errorNote) {
+              setStatusMessage(result.errorNote);
+            }
+            const payloadJs = `window.__SAI_RESOLVE_FORM_ANSWERS__ && window.__SAI_RESOLVE_FORM_ANSWERS__(${JSON.stringify(
+              msg.requestId
+            )}, ${JSON.stringify(result.answers)}); true;`;
+            driverRef.current?.inject(payloadJs);
+          })
+          .catch(() => {
+            const payloadJs = `window.__SAI_RESOLVE_FORM_ANSWERS__ && window.__SAI_RESOLVE_FORM_ANSWERS__(${JSON.stringify(
+              msg.requestId
+            )}, []); true;`;
+            driverRef.current?.inject(payloadJs);
+          });
+        return;
+      }
+
+      if (msg.type === 'PAGE_FORM_FILLED') {
+        setIsFillingManualForm(false);
+        setStatusMessage(msg.summary);
+        return;
+      }
+
       const resolver = pendingMsgResolverRef.current;
       if (resolver) {
         pendingMsgResolverRef.current = null;
@@ -189,14 +241,20 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         reject(new Error('شاشة لنكد إن غير جاهزة بعد'));
         return;
       }
-      const timer = setTimeout(() => {
+
+      let settled = false;
+      const finish = (loadedUrl: string) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
         pendingLoadResolverRef.current = null;
-        resolve(targetUrl);
-      }, timeoutMs);
+        setTimeout(() => resolve(loadedUrl), 1200);
+      };
+
+      const timer = setTimeout(() => finish(targetUrl), timeoutMs);
 
       pendingLoadResolverRef.current = (loadedUrl: string) => {
-        clearTimeout(timer);
-        resolve(loadedUrl);
+        finish(loadedUrl);
       };
 
       driver.navigate(targetUrl);
@@ -204,7 +262,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const runInjectedScript = useCallback(
-    (script: string, timeoutMs = 45000) => {
+    (script: string, timeoutMs = 75000) => {
       return new Promise<ScriptBridgeMessage>((resolve) => {
         const driver = driverRef.current;
         if (!driver) {
@@ -247,6 +305,8 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
   const stopBatch = useCallback((reason?: string) => {
     abortFlagRef.current = true;
     runningRef.current = false;
+    pendingLoadResolverRef.current = null;
+    pendingMsgResolverRef.current = null;
     setCountdownSeconds(0);
     setCurrentJobTitle(null);
     deactivateKeepAwake(KEEP_AWAKE_TAG);
@@ -258,14 +318,79 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  /**
+   * Opens any HTTPS LinkedIn or external company job link right inside the WebView
+   * so the user can also use the 1-tap AI Form Agent on manual/external career portals.
+   */
+  const openJobManually = useCallback(
+    async (jobUrl: string) => {
+      if (!jobUrl) return;
+      if (/^https:\/\//i.test(jobUrl)) {
+        router.push('/(tabs)/linkedin');
+        setStatusMessage(
+          'تم فتح الوظيفة — يمكنك الضغط على «عبّئ النموذج (AI)» عند ظهور الأسئلة.'
+        );
+        setTimeout(() => {
+          driverRef.current?.navigate(jobUrl);
+        }, 250);
+      }
+    },
+    [router]
+  );
+
+  /**
+   * 1-tap AI Form Filler for ANY currently open manual LinkedIn step or external company form.
+   */
+  const fillCurrentPageWithAi = useCallback(async () => {
+    if (runningRef.current || isFillingManualForm) return;
+    const driver = driverRef.current;
+    if (!driver) {
+      setStatusMessage('افتح صفحة النموذج أولاً داخل تبويب لنكد إن.');
+      return;
+    }
+    const latest = await loadSettings();
+    settingsRef.current = latest;
+    setSettings(latest);
+
+    setIsFillingManualForm(true);
+    setStatusMessage('الوكيل الذكي يفحص حقول الصفحة الحالية...');
+    driver.inject(buildFillCurrentPageFormScript());
+
+    setTimeout(() => {
+      setIsFillingManualForm(false);
+    }, 30000);
+  }, [isFillingManualForm]);
+
   const processJobItem = useCallback(
     async (
       job: DiscoveredJob,
-      currentSettings: AppSettings
+      currentSettings: AppSettings,
+      searchUrlForFallback?: string
     ): Promise<ScriptBridgeMessage> => {
       setCurrentJobTitle(`${job.title} — ${job.company}`);
       setPhase('processing');
-      await waitForNavigation(job.jobUrl);
+
+      if (job.jobUrl) {
+        setStatusMessage('جاري الانتقال لصفحة الوظيفة...');
+        await waitForNavigation(job.jobUrl);
+      } else if (typeof job.cardIndex === 'number') {
+        if (searchUrlForFallback) {
+          await waitForNavigation(searchUrlForFallback);
+          await runInjectedScript(
+            buildExtractJobsScript(currentSettings.city),
+            20000
+          );
+        }
+        setStatusMessage('جاري فتح بطاقة الوظيفة...');
+        driverRef.current?.inject(buildClickCardIndexScript(job.cardIndex));
+        await new Promise((r) => setTimeout(r, 2500));
+      } else {
+        return {
+          type: 'JOB_FAILED',
+          reason: 'لم يتم العثور على رابط مباشر للوظيفة',
+        };
+      }
+
       if (abortFlagRef.current) {
         return { type: 'JOB_SKIPPED', reason: 'تم إيقاف الدفعة' };
       }
@@ -275,11 +400,13 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
       );
       const script = buildProcessCurrentJobScript({
         dryRun: currentSettings.dryRunMode,
+        aiFormAgentEnabled: currentSettings.aiFormAgentEnabled,
         excludedKeywords,
+        knownTitle: job.title,
+        knownCompany: job.company,
       });
 
-      const outcome = await runInjectedScript(script);
-      return outcome;
+      return runInjectedScript(script, 80000);
     },
     [runInjectedScript, waitForNavigation]
   );
@@ -294,6 +421,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
     }
 
     const activeSettings = await loadSettings();
+    settingsRef.current = activeSettings;
     setSettings(activeSettings);
     setBatchTarget(activeSettings.dailyLimit);
 
@@ -306,6 +434,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
     let batchSkipped = 0;
     let batchFailed = 0;
     let consecutiveFailures = 0;
+    let needsHumanDelayBeforeNext = false;
 
     try {
       await activateKeepAwakeAsync(KEEP_AWAKE_TAG);
@@ -314,13 +443,14 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
       setPhase('searching');
       setStatusMessage(
         activeSettings.dryRunMode
-          ? 'وضع التجربة: جاري فتح نتائج Easy Apply بدون إرسال فعلي...'
-          : 'جاري فتح نتائج Easy Apply والبحث عن الوظائف الجديدة...'
+          ? 'وضع التجربة (AI Agent): جاري فتح نتائج لنكد إن وقراءة الوظائف...'
+          : 'الوكيل الذكي: جاري فتح نتائج لنكد إن والبدء في التقديم الآلي...'
       );
 
       const searchUrl = buildLinkedInEasyApplySearchUrl(
         activeSettings.jobTitle,
-        activeSettings.city
+        activeSettings.city,
+        !activeSettings.includeExternalJobs
       );
       await waitForNavigation(searchUrl);
 
@@ -328,7 +458,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
 
       const extractResult = await runInjectedScript(
         buildExtractJobsScript(activeSettings.city),
-        30000
+        35000
       );
 
       if (extractResult.type === 'SECURITY_STOP') {
@@ -341,25 +471,37 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      if (extractResult.type !== 'JOBS_EXTRACTED' || extractResult.jobs.length === 0) {
+      if (
+        extractResult.type !== 'JOBS_EXTRACTED' ||
+        extractResult.jobs.length === 0
+      ) {
         setPhase('completed');
-        setStatusMessage('لم يتم العثور على وظائف Easy Apply مطابقة حالياً.');
-        await sendLocalNotification(
-          'انتهت جولة سعي',
-          'لم يتم العثور على وظائف Easy Apply جديدة مطابقة لإعداداتك.'
-        );
+        const msg =
+          extractResult.type === 'JOBS_EXTRACTED' && extractResult.debugNote
+            ? extractResult.debugNote
+            : 'لم يتم العثور على وظائف مطابقة لإعداداتك حالياً.';
+        setStatusMessage(msg);
+        await sendLocalNotification('انتهت جولة سعي', msg);
         return;
       }
+
+      setStatusMessage(
+        `تم رصد ${extractResult.jobs.length} وظيفة — جاري الفحص والتقديم...`
+      );
 
       const excludedList = parseExcludedKeywords(
         activeSettings.excludedKeywordsText
       );
 
-      for (const job of extractResult.jobs) {
+      for (let idx = 0; idx < extractResult.jobs.length; idx++) {
+        const job = extractResult.jobs[idx];
         if (abortFlagRef.current) break;
         if (batchAppliedOrDry >= activeSettings.dailyLimit) break;
 
-        // 1. Check same job duplicate for current mode
+        if (job.alreadyApplied) {
+          continue;
+        }
+
         const alreadyRecorded = await hasRecordedJobForMode(
           job.jobExternalId,
           activeSettings.dryRunMode
@@ -368,8 +510,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
           continue;
         }
 
-        // 2. Check 30-day company cooldown (live submissions only; dry-run excluded)
-        if (!activeSettings.dryRunMode) {
+        if (!activeSettings.dryRunMode && job.company !== 'شركة على لنكد إن') {
           const companyInCooldown = await hasAppliedToCompanyWithinDays(
             normalizeCompanyName(job.company),
             30
@@ -387,35 +528,46 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
           }
         }
 
-        // 3. Fast pre-check excluded keywords on title/company before opening
-        const quickHaystack = `${job.title} ${job.company}`.toLowerCase();
+        const titleLower = job.title.toLowerCase();
         const hitKw = excludedList.find((kw) =>
-          quickHaystack.includes(kw.toLowerCase())
+          titleLower.includes(kw.toLowerCase())
         );
         if (hitKw) {
           batchSkipped += 1;
           await upsertApplicationRecord({
             ...job,
             status: 'skipped',
-            reason: `تم التخطي لوجود كلمة مستبعدة: «${hitKw}»`,
+            reason: `تم التخطي لوجود كلمة مستبعدة في المسمى: «${hitKw}»`,
             isDryRun: activeSettings.dryRunMode,
           });
           await refreshData();
           continue;
         }
 
-        // 4. Random 30–90s human delay before subsequent requests
-        if (batchAppliedOrDry > 0) {
+        if (needsHumanDelayBeforeNext) {
           const delaySec = pickRandomDelaySeconds(30, 90);
           setStatusMessage(
-            `فاصل أمان عشوائي قبل الوظيفة التالية (${delaySec} ثانية)...`
+            `انتظار عشوائي قبل الوظيفة التالية (${batchAppliedOrDry}/${activeSettings.dailyLimit})`
           );
           await waitRandomDelay(delaySec);
           if (abortFlagRef.current) break;
         }
 
-        // 5. Open and process job
-        const outcome = await processJobItem(job, activeSettings);
+        const outcome = await processJobItem(
+          job,
+          activeSettings,
+          idx > 0 ? searchUrl : undefined
+        );
+
+        const finalJobId =
+          ('resolvedJobId' in outcome && outcome.resolvedJobId) ||
+          job.jobExternalId;
+        const finalJobUrl =
+          ('externalUrl' in outcome && outcome.externalUrl) ||
+          job.jobUrl ||
+          (/^\d+$/.test(finalJobId)
+            ? `https://www.linkedin.com/jobs/view/${finalJobId}/`
+            : searchUrl);
 
         if (outcome.type === 'SECURITY_STOP') {
           setPhase('stopped_security');
@@ -430,9 +582,14 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         if (outcome.type === 'JOB_APPLIED') {
           consecutiveFailures = 0;
           batchAppliedOrDry += 1;
+          needsHumanDelayBeforeNext = true;
           setProcessedInBatch(batchAppliedOrDry);
           await upsertApplicationRecord({
-            ...job,
+            jobExternalId: finalJobId,
+            title: job.title,
+            company: job.company,
+            city: job.city,
+            jobUrl: finalJobUrl,
             status: 'applied',
             reason: outcome.reason,
             isDryRun: false,
@@ -440,26 +597,44 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         } else if (outcome.type === 'JOB_DRY_RUN_OK') {
           consecutiveFailures = 0;
           batchAppliedOrDry += 1;
+          needsHumanDelayBeforeNext = true;
           setProcessedInBatch(batchAppliedOrDry);
           await upsertApplicationRecord({
-            ...job,
+            jobExternalId: finalJobId,
+            title: job.title,
+            company: job.company,
+            city: job.city,
+            jobUrl: finalJobUrl,
             status: 'dry_run',
             reason: outcome.reason,
             isDryRun: true,
           });
-        } else if (outcome.type === 'JOB_MANUAL_REQUIRED') {
+        } else if (
+          outcome.type === 'JOB_MANUAL_REQUIRED' ||
+          outcome.type === 'JOB_EXTERNAL_APPLY'
+        ) {
           consecutiveFailures = 0;
           batchSkipped += 1;
+          needsHumanDelayBeforeNext = false;
           await upsertApplicationRecord({
-            ...job,
+            jobExternalId: finalJobId,
+            title: job.title,
+            company: job.company,
+            city: job.city,
+            jobUrl: finalJobUrl,
             status: 'manual_required',
             reason: outcome.reason,
             isDryRun: activeSettings.dryRunMode,
           });
         } else if (outcome.type === 'JOB_SKIPPED') {
           batchSkipped += 1;
+          needsHumanDelayBeforeNext = false;
           await upsertApplicationRecord({
-            ...job,
+            jobExternalId: finalJobId,
+            title: job.title,
+            company: job.company,
+            city: job.city,
+            jobUrl: finalJobUrl,
             status: 'skipped',
             reason: outcome.reason,
             isDryRun: activeSettings.dryRunMode,
@@ -467,8 +642,13 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         } else if (outcome.type === 'JOB_FAILED') {
           consecutiveFailures += 1;
           batchFailed += 1;
+          needsHumanDelayBeforeNext = false;
           await upsertApplicationRecord({
-            ...job,
+            jobExternalId: finalJobId,
+            title: job.title,
+            company: job.company,
+            city: job.city,
+            jobUrl: finalJobUrl,
             status: 'failed',
             reason: outcome.reason,
             isDryRun: activeSettings.dryRunMode,
@@ -491,7 +671,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
       if (!abortFlagRef.current) {
         setPhase('completed');
         const modeLabel = activeSettings.dryRunMode ? 'التجربة' : 'التقديم';
-        const summaryText = `اكتملت دفعة ${modeLabel}: ناجحة ${batchAppliedOrDry} · تخطّى ${batchSkipped} · فشل ${batchFailed}`;
+        const summaryText = `اكتملت دفعة ${modeLabel}: ناجحة ${batchAppliedOrDry} · تخطّى/يدوي ${batchSkipped} · فشل ${batchFailed}`;
         setStatusMessage(summaryText);
         await sendLocalNotification('ملخص دفعة سعي', summaryText);
       }
@@ -512,7 +692,6 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
     waitRandomDelay,
   ]);
 
-  // Auto-start batch when launched via iOS Shortcuts or autoStartOnLaunch setting
   useEffect(() => {
     if (!settingsLoadedRef.current) return;
     if (sessionState !== 'authenticated') return;
@@ -535,6 +714,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
       }
 
       const activeSettings = await loadSettings();
+      settingsRef.current = activeSettings;
       runningRef.current = true;
       abortFlagRef.current = false;
 
@@ -568,6 +748,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
           JOB_APPLIED: 'applied',
           JOB_DRY_RUN_OK: 'dry_run',
           JOB_MANUAL_REQUIRED: 'manual_required',
+          JOB_EXTERNAL_APPLY: 'manual_required',
           JOB_SKIPPED: 'skipped',
           JOB_FAILED: 'failed',
         } as const;
@@ -575,12 +756,14 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         if (outcome.type in statusMap) {
           const mappedStatus =
             statusMap[outcome.type as keyof typeof statusMap];
+          const updatedUrl =
+            ('externalUrl' in outcome && outcome.externalUrl) || row.jobUrl;
           await upsertApplicationRecord({
             jobExternalId: row.jobExternalId,
             title: row.title,
             company: row.company,
             city: row.city,
-            jobUrl: row.jobUrl,
+            jobUrl: updatedUrl,
             status: mappedStatus,
             reason: 'reason' in outcome ? outcome.reason : '',
             isDryRun: activeSettings.dryRunMode,
@@ -617,11 +800,14 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         processedInBatch,
         batchTarget,
         countdownSeconds,
+        isFillingManualForm,
         registerWebViewDriver,
         handleWebViewMessage,
         handleWebViewLoadEnd,
         startBatch,
         retrySingleJob,
+        openJobManually,
+        fillCurrentPageWithAi,
         stopBatch,
       }}
     >

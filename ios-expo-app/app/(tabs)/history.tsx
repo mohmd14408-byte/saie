@@ -26,7 +26,7 @@ const STATUS_META: Record<
 
 export default function HistoryScreen() {
   const { t } = useTranslation();
-  const { history, retrySingleJob, phase } = useRunContext();
+  const { history, retrySingleJob, openJobManually, phase } = useRunContext();
   const [filter, setFilter] = useState<HistoryFilter>('all');
   const [exportNote, setExportNote] = useState<string | null>(null);
 
@@ -95,6 +95,15 @@ export default function HistoryScreen() {
             >
               <Text style={styles.retryButtonText}>{t('history.retry')}</Text>
             </Pressable>
+
+            {item.jobUrl ? (
+              <Pressable
+                onPress={() => openJobManually(item.jobUrl)}
+                style={styles.openButton}
+              >
+                <Text style={styles.openButtonText}>افتح الوظيفة</Text>
+              </Pressable>
+            ) : null}
           </View>
         )}
       </View>
@@ -271,6 +280,7 @@ const styles = StyleSheet.create({
   cardActions: {
     flexDirection: 'row',
     justifyContent: 'flex-start',
+    gap: 8,
     marginTop: 4,
   },
   retryButton: {
@@ -283,6 +293,21 @@ const styles = StyleSheet.create({
   },
   retryButtonText: {
     color: '#ffffff',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  openButton: {
+    minHeight: 38,
+    paddingHorizontal: 14,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#059669',
+    backgroundColor: '#ecfdf5',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  openButtonText: {
+    color: '#065f46',
     fontSize: 12,
     fontWeight: '700',
   },

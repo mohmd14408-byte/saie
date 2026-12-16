@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef } from 'react';
 import {
   ActivityIndicator,
   Pressable,
@@ -16,16 +16,19 @@ import {
 } from '@/lib/linkedinSession';
 import { useRunContext } from '@/lib/RunContext';
 
+const INITIAL_WEBVIEW_SOURCE = { uri: LINKEDIN_URLS.login };
+
 /**
  * LinkedIn WebView Screen:
  * - Persists user session natively via iOS WKWebView cookies (never stores passwords).
- * - Exposes a clean navigation + script-injection driver to RunContext for Easy Apply batches.
- * - Allows non-top-frame subframes (!request.isTopFrame) so captcha/security verification works.
+ * - Exposes a single stable source prop and navigates via injectJavaScript so batch
+ *   automation never suffers double-load races.
+ * - Provides 1-tap «عبّئ النموذج (AI)» button to fill any manual LinkedIn or external
+ *   HTTPS company career form directly from the user's CV and saved preferences.
  */
 export default function LinkedInScreen() {
   const { t } = useTranslation();
   const webViewRef = useRef<WebView | null>(null);
-  const [currentUrl, setCurrentUrl] = useState<string>(LINKEDIN_URLS.login);
 
   const {
     settings,
@@ -33,11 +36,14 @@ export default function LinkedInScreen() {
     setSessionState,
     phase,
     statusMessage,
+    currentJobTitle,
     countdownSeconds,
+    isFillingManualForm,
     registerWebViewDriver,
     handleWebViewMessage,
     handleWebViewLoadEnd,
     startBatch,
+    fillCurrentPageWithAi,
     stopBatch,
   } = useRunContext();
 
@@ -48,18 +54,16 @@ export default function LinkedInScreen() {
 
   const navigateOrReloadUrl = (targetUrl: string) => {
     setSessionState('loading');
-    setCurrentUrl(targetUrl);
     webViewRef.current?.injectJavaScript(
-      `window.location.href = ${JSON.stringify(targetUrl)}; true;`
+      `window.location.assign(${JSON.stringify(targetUrl)}); true;`
     );
   };
 
   useEffect(() => {
     registerWebViewDriver({
       navigate: (url: string) => {
-        setCurrentUrl(url);
         webViewRef.current?.injectJavaScript(
-          `window.location.href = ${JSON.stringify(url)}; true;`
+          `window.location.assign(${JSON.stringify(url)}); true;`
         );
       },
       inject: (script: string) => {
@@ -88,19 +92,28 @@ export default function LinkedInScreen() {
       <View style={styles.topPanel}>
         <SessionStatusBar state={sessionState} />
 
-        {isRunning && (
+        {(isRunning || isFillingManualForm || Boolean(statusMessage)) && (
           <View style={styles.runningBar}>
-            <Text style={styles.runningText} numberOfLines={2}>
-              {countdownSeconds > 0
-                ? `انتظار عشوائي: ${countdownSeconds} ثانية — ${statusMessage}`
-                : statusMessage || 'جاري تنفيذ الدفعة...'}
-            </Text>
-            <Pressable
-              onPress={() => stopBatch()}
-              style={styles.stopSmallButton}
-            >
-              <Text style={styles.stopSmallText}>إيقاف</Text>
-            </Pressable>
+            <View style={styles.runningTextWrap}>
+              {currentJobTitle ? (
+                <Text style={styles.runningJobTitle} numberOfLines={1}>
+                  {currentJobTitle}
+                </Text>
+              ) : null}
+              <Text style={styles.runningText} numberOfLines={2}>
+                {countdownSeconds > 0
+                  ? `فاصل أمان عشوائي: ${countdownSeconds} ثانية — ${statusMessage}`
+                  : statusMessage || 'جاري تنفيذ الدفعة...'}
+              </Text>
+            </View>
+            {isRunning && (
+              <Pressable
+                onPress={() => stopBatch()}
+                style={styles.stopSmallButton}
+              >
+                <Text style={styles.stopSmallText}>إيقاف</Text>
+              </Pressable>
+            )}
           </View>
         )}
 
@@ -112,6 +125,18 @@ export default function LinkedInScreen() {
             >
               <Text style={styles.startButtonText}>
                 {settings.dryRunMode ? 'ابدأ (تجربة)' : 'ابدأ التقديم'}
+              </Text>
+            </Pressable>
+          )}
+
+          {!isRunning && (
+            <Pressable
+              disabled={isFillingManualForm}
+              onPress={fillCurrentPageWithAi}
+              style={[styles.actionButton, styles.aiFillButton]}
+            >
+              <Text style={styles.aiFillButtonText}>
+                {isFillingManualForm ? 'جاري التعبئة...' : 'عبّئ النموذج (AI)'}
               </Text>
             </Pressable>
           )}
@@ -149,7 +174,7 @@ export default function LinkedInScreen() {
       <View style={styles.webViewWrapper}>
         <WebView
           ref={webViewRef}
-          source={{ uri: currentUrl }}
+          source={INITIAL_WEBVIEW_SOURCE}
           sharedCookiesEnabled={true}
           thirdPartyCookiesEnabled={true}
           domStorageEnabled={true}
@@ -169,7 +194,11 @@ export default function LinkedInScreen() {
           }}
           onShouldStartLoadWithRequest={(request) => {
             if (!request.isTopFrame) return true;
-            return isTrustedLinkedInUrl(request.url);
+            if (isRunning) {
+              return isTrustedLinkedInUrl(request.url);
+            }
+            // Outside automated batch, allow HTTPS external career forms so 1-tap AI Form Fill works there too
+            return /^https:\/\//i.test(request.url);
           }}
           renderLoading={() => (
             <View style={styles.loaderOverlay}>
@@ -208,8 +237,17 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 8,
   },
-  runningText: {
+  runningTextWrap: {
     flex: 1,
+    gap: 2,
+  },
+  runningJobTitle: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#064e3b',
+    textAlign: 'right',
+  },
+  runningText: {
     fontSize: 12,
     fontWeight: '600',
     color: '#065f46',
@@ -251,6 +289,15 @@ const styles = StyleSheet.create({
     borderColor: '#059669',
   },
   startButtonText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#ffffff',
+  },
+  aiFillButton: {
+    backgroundColor: '#0f172a',
+    borderColor: '#0f172a',
+  },
+  aiFillButtonText: {
     fontSize: 12,
     fontWeight: '700',
     color: '#ffffff',

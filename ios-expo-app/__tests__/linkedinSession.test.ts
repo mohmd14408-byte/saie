@@ -4,8 +4,13 @@ jest.mock('@react-native-async-storage/async-storage', () => ({
   removeItem: jest.fn(async () => undefined),
 }));
 
+import { resolveKnownProfileField } from '@/lib/formAgentClient';
 import {
+  buildClickCardIndexScript,
+  buildExtractJobsScript,
+  buildFillCurrentPageFormScript,
   buildLinkedInEasyApplySearchUrl,
+  buildProcessCurrentJobScript,
   pickRandomDelaySeconds,
 } from '@/lib/linkedinApplyScript';
 import {
@@ -47,12 +52,72 @@ describe('linkedinSession helpers', () => {
   });
 });
 
-describe('apply script & settings helpers', () => {
-  it('builds Easy Apply search URL with f_AL=true', () => {
-    const url = buildLinkedInEasyApplySearchUrl('HR Assistant', 'Riyadh');
-    expect(url).toContain('f_AL=true');
-    expect(url).toContain('keywords=HR+Assistant');
-    expect(url).toContain('location=Riyadh');
+describe('apply script, AI Form Agent & settings helpers', () => {
+  it('builds Easy Apply and All Jobs search URLs properly', () => {
+    const easyUrl = buildLinkedInEasyApplySearchUrl('HR Assistant', 'Riyadh', true);
+    expect(easyUrl).toContain('f_AL=true');
+    expect(easyUrl).toContain('keywords=HR+Assistant');
+    expect(easyUrl).toContain('location=Riyadh');
+
+    const allUrl = buildLinkedInEasyApplySearchUrl('HR Assistant', 'Riyadh', false);
+    expect(allUrl).not.toContain('f_AL=true');
+  });
+
+  it('generates syntactically valid injected WebView scripts including AI Form Agent bridge', () => {
+    const extractJs = buildExtractJobsScript('الرياض');
+    const clickJs = buildClickCardIndexScript(0);
+    const processJs = buildProcessCurrentJobScript({
+      dryRun: false,
+      aiFormAgentEnabled: true,
+      excludedKeywords: ['Senior', 'مبيعات'],
+      knownTitle: 'HR Specialist',
+      knownCompany: '700apps',
+    });
+    const fillPageJs = buildFillCurrentPageFormScript();
+
+    expect(() => new Function(extractJs)).not.toThrow();
+    expect(() => new Function(clickJs)).not.toThrow();
+    expect(() => new Function(processJs)).not.toThrow();
+    expect(() => new Function(fillPageJs)).not.toThrow();
+    expect(processJs).toContain('FORM_QUESTIONS_REQUEST');
+    expect(processJs).toContain('التقدم السهل');
+    expect(fillPageJs).toContain('PAGE_FORM_FILLED');
+  });
+
+  it('resolves known factual profile questions safely and blocks sensitive ID fields', () => {
+    const yearsAns = resolveKnownProfileField(
+      {
+        id: 'f1',
+        kind: 'number',
+        label: 'How many years of HR experience do you have?',
+        required: true,
+      },
+      DEFAULT_SETTINGS
+    );
+    expect(yearsAns?.canAnswer).toBe(true);
+    expect(yearsAns?.value).toBe('2');
+
+    const idAns = resolveKnownProfileField(
+      {
+        id: 'f2',
+        kind: 'text',
+        label: 'National ID / رقم الهوية الوطنية',
+        required: true,
+      },
+      DEFAULT_SETTINGS
+    );
+    expect(idAns?.canAnswer).toBe(false);
+
+    const openEnded = resolveKnownProfileField(
+      {
+        id: 'f3',
+        kind: 'textarea',
+        label: 'Why do you want to join ZenHR?',
+        required: true,
+      },
+      DEFAULT_SETTINGS
+    );
+    expect(openEnded).toBeNull();
   });
 
   it('keeps random delay strictly between 30 and 90 seconds', () => {
@@ -63,8 +128,9 @@ describe('apply script & settings helpers', () => {
     }
   });
 
-  it('defaults settings to dryRunMode=true and dailyLimit=12', () => {
+  it('defaults settings to dryRunMode=true, aiFormAgentEnabled=true, and dailyLimit=12', () => {
     expect(DEFAULT_SETTINGS.dryRunMode).toBe(true);
+    expect(DEFAULT_SETTINGS.aiFormAgentEnabled).toBe(true);
     expect(DEFAULT_SETTINGS.dailyLimit).toBe(12);
     expect(settingsSchema.safeParse(DEFAULT_SETTINGS).success).toBe(true);
     expect(parseExcludedKeywords('تمهير، Intern, Senior')).toEqual([

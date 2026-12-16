@@ -1,15 +1,21 @@
 /**
- * Single-file LinkedIn Easy Apply automation script for Sai (سعي).
- * -------------------------------------------------------------------
- * Easy-to-maintain design:
- * - Relies strictly on button text, aria-label, role, and input semantics
- *   (NO brittle obfuscated LinkedIn CSS class names).
- * - Never modifies or replaces the user's saved LinkedIn CV.
- * - Never guesses answers to additional screening questions: skips immediately
- *   and reports "manual_required" ("تحتاج تدخل يدوي").
+ * Single-file LinkedIn Easy Apply + AI Form Agent automation script for Sai (سعي).
+ * -------------------------------------------------------------------------------
+ * Works on BOTH LinkedIn Mobile Web (iOS WKWebView) and Desktop Web, in BOTH
+ * Arabic («التقدم السهل», «تم التقدم», «التالي», «مراجعة», «إرسال الطلب») and English.
+ *
+ * Key capabilities:
+ * - Reads visible job cards across 3 resilient layers (links, data attributes, mobile SPA cards).
+ * - When Easy Apply or any manual/external application form contains screening questions,
+ *   extracts every visible unanswered field (text, number, textarea, select, radio, checkbox)
+ *   and requests truthful answers from the AI Form Agent via a 2-way WebView bridge.
+ * - Applies answers using React/Ember-compatible native value setters and DOM events.
+ * - Never alters or replaces the user's saved LinkedIn CV.
  * - Immediately halts on any captcha, security checkpoint, or restriction notice.
- * - Supports Dry-Run mode (walks modal without clicking Submit).
+ * - Supports Dry-Run mode (walks modal up to Submit without clicking Submit).
  */
+
+import type { FormQuestionField } from '@/lib/formAgentClient';
 
 export interface DiscoveredJob {
   jobExternalId: string;
@@ -17,30 +23,56 @@ export interface DiscoveredJob {
   company: string;
   city: string;
   jobUrl: string;
+  alreadyApplied?: boolean;
+  cardIndex?: number;
 }
 
 export type ScriptBridgeMessage =
-  | { type: 'JOBS_EXTRACTED'; jobs: DiscoveredJob[] }
-  | { type: 'JOB_APPLIED'; reason: string }
-  | { type: 'JOB_DRY_RUN_OK'; reason: string }
-  | { type: 'JOB_MANUAL_REQUIRED'; reason: string }
-  | { type: 'JOB_SKIPPED'; reason: string }
-  | { type: 'JOB_FAILED'; reason: string }
+  | { type: 'SCRIPT_PROGRESS'; message: string }
+  | {
+      type: 'FORM_QUESTIONS_REQUEST';
+      requestId: string;
+      jobTitle: string;
+      company: string;
+      fields: FormQuestionField[];
+    }
+  | {
+      type: 'PAGE_FORM_FILLED';
+      filledCount: number;
+      skippedCount: number;
+      summary: string;
+    }
+  | { type: 'JOBS_EXTRACTED'; jobs: DiscoveredJob[]; debugNote?: string }
+  | { type: 'JOB_APPLIED'; reason: string; resolvedJobId?: string }
+  | { type: 'JOB_DRY_RUN_OK'; reason: string; resolvedJobId?: string }
+  | { type: 'JOB_MANUAL_REQUIRED'; reason: string; resolvedJobId?: string }
+  | {
+      type: 'JOB_EXTERNAL_APPLY';
+      reason: string;
+      externalUrl?: string;
+      resolvedJobId?: string;
+    }
+  | { type: 'JOB_SKIPPED'; reason: string; resolvedJobId?: string }
+  | { type: 'JOB_FAILED'; reason: string; resolvedJobId?: string }
   | { type: 'SECURITY_STOP'; reason: string };
 
 /**
- * Builds LinkedIn Jobs search URL filtered strictly to Easy Apply (f_AL=true).
+ * Builds LinkedIn Jobs search URL.
+ * When easyApplyOnly is true (default), includes f_AL=true.
  */
 export function buildLinkedInEasyApplySearchUrl(
   jobTitle: string,
-  city: string
+  city: string,
+  easyApplyOnly = true
 ): string {
   const params = new URLSearchParams({
     keywords: jobTitle.trim(),
     location: city.trim(),
-    f_AL: 'true',
     sortBy: 'DD',
   });
+  if (easyApplyOnly) {
+    params.set('f_AL', 'true');
+  }
   return `https://www.linkedin.com/jobs/search/?${params.toString()}`;
 }
 
@@ -54,106 +86,9 @@ export function pickRandomDelaySeconds(minSec = 30, maxSec = 90): number {
 }
 
 /**
- * Injected into LinkedIn Easy Apply search results page to extract visible jobs
- * using semantic anchors and list structure (no fragile CSS class selectors).
+ * Shared DOM helpers stringified into both Easy Apply and Manual Page AI Form Filler scripts.
  */
-export function buildExtractJobsScript(fallbackCity: string): string {
-  const cityLiteral = JSON.stringify(fallbackCity);
-  return `(function() {
-  function post(payload) {
-    try {
-      window.ReactNativeWebView && window.ReactNativeWebView.postMessage(JSON.stringify(payload));
-    } catch (e) {}
-  }
-
-  function hasSecurityChallenge() {
-    var href = (window.location.href || '').toLowerCase();
-    var bodyText = ((document.body && document.body.innerText) || '').toLowerCase();
-    var urlHit = /checkpoint|challenge|security-verification|captcha|restricted/.test(href);
-    var textHit = /security verification|unusual activity|verify your identity|account has been restricted|let's do a quick security check|تحقق أمني|تم تقييد|نشاط غير معتاد|أثبت أنك لست روبوت/.test(bodyText);
-    return urlHit || textHit;
-  }
-
-  setTimeout(function() {
-    if (hasSecurityChallenge()) {
-      post({ type: 'SECURITY_STOP', reason: 'ظهر تحقق أمني أو كابتشا أو رسالة تقييد في صفحة البحث' });
-      return;
-    }
-
-    var links = Array.prototype.slice.call(
-      document.querySelectorAll('a[href*="/jobs/view/"], a[href*="currentJobId="]')
-    );
-
-    var seen = {};
-    var jobs = [];
-
-    for (var i = 0; i < links.length; i++) {
-      var a = links[i];
-      var href = a.getAttribute('href') || '';
-      var match = href.match(/\\/jobs\\/view\\/(\\d+)/) || href.match(/currentJobId=(\\d+)/);
-      if (!match) continue;
-      var jobId = match[1];
-      if (seen[jobId]) continue;
-      seen[jobId] = true;
-
-      var title = (a.getAttribute('aria-label') || a.innerText || '').replace(/\\s+/g, ' ').trim();
-      if (!title || title.length < 2) title = 'وظيفة على لنكد إن #' + jobId;
-
-      var container = a.closest('li') || a.closest('[role="listitem"]') || a.parentElement;
-      var company = 'شركة على لنكد إن';
-      var city = ${cityLiteral};
-
-      if (container) {
-        var lines = (container.innerText || '')
-          .split('\\n')
-          .map(function(s) { return s.trim(); })
-          .filter(Boolean);
-        // Typically line 0 is title, line 1 is company, line 2 is location
-        if (lines.length >= 2 && lines[1] !== title) {
-          company = lines[1];
-        }
-        if (lines.length >= 3 && lines[2].length <= 60) {
-          city = lines[2];
-        }
-      }
-
-      jobs.push({
-        jobExternalId: jobId,
-        title: title,
-        company: company,
-        city: city,
-        jobUrl: 'https://www.linkedin.com/jobs/view/' + jobId + '/'
-      });
-
-      if (jobs.length >= 25) break;
-    }
-
-    post({ type: 'JOBS_EXTRACTED', jobs: jobs });
-  }, 2800);
-  true;
-})();`;
-}
-
-/**
- * Injected into an individual LinkedIn job page (/jobs/view/<id>/).
- * Follows strict safety rules:
- * - Stops immediately on security check / captcha / restriction
- * - Skips excluded keywords
- * - Uses only aria-label & visible button text
- * - Never guesses additional questions (closes modal & marks manual_required)
- * - In dryRun mode, reaches Submit without clicking it
- */
-export function buildProcessCurrentJobScript(options: {
-  dryRun: boolean;
-  excludedKeywords: string[];
-}): string {
-  const dryRunLiteral = JSON.stringify(Boolean(options.dryRun));
-  const excludedLiteral = JSON.stringify(options.excludedKeywords);
-
-  return `(async function() {
-  var DRY_RUN = ${dryRunLiteral};
-  var EXCLUDED = ${excludedLiteral};
-
+const SHARED_FORM_DOM_HELPERS = `
   function post(payload) {
     try {
       window.ReactNativeWebView && window.ReactNativeWebView.postMessage(JSON.stringify(payload));
@@ -178,6 +113,584 @@ export function buildProcessCurrentJobScript(options: {
     return rect.width > 0 && rect.height > 0;
   }
 
+  function labelForControl(container, el) {
+    var aria = normalize(el.getAttribute('aria-label') || '');
+    if (aria && aria.length >= 2) return aria;
+    var labelledBy = el.getAttribute('aria-labelledby');
+    if (labelledBy) {
+      var refEl = document.getElementById(labelledBy);
+      if (refEl) {
+        var refTxt = normalize(refEl.innerText || refEl.textContent || '');
+        if (refTxt) return refTxt.slice(0, 260);
+      }
+    }
+    var id = el.getAttribute('id');
+    if (id) {
+      try {
+        var lbl = container.querySelector('label[for="' + id.replace(/"/g, '\\\\"') + '"]');
+        if (lbl) {
+          var lblTxt = normalize(lbl.innerText || lbl.textContent || '');
+          if (lblTxt) return lblTxt.slice(0, 260);
+        }
+      } catch (e) {}
+    }
+    var parentLbl = el.closest('label');
+    if (parentLbl) {
+      var pTxt = normalize(parentLbl.innerText || parentLbl.textContent || '');
+      if (pTxt) return pTxt.slice(0, 260);
+    }
+    var placeholder = normalize(el.getAttribute('placeholder') || '');
+    var parentGroup = el.closest('fieldset, .fb-dash-form-element, div');
+    if (parentGroup) {
+      var heading = parentGroup.querySelector('legend, label, h3, h4, span');
+      if (heading && heading !== el) {
+        var hTxt = normalize(heading.innerText || heading.textContent || '');
+        if (hTxt && hTxt.length >= 2) return hTxt.slice(0, 260);
+      }
+    }
+    return placeholder.slice(0, 200);
+  }
+
+  function isControlRequired(el, labelText) {
+    if (el.required) return true;
+    if (el.getAttribute('aria-required') === 'true') return true;
+    if (/\\*|مطلوب|required/i.test(labelText || '')) return true;
+    return false;
+  }
+
+  function setNativeInputValue(el, value) {
+    try {
+      var proto = el.tagName === 'TEXTAREA'
+        ? window.HTMLTextAreaElement.prototype
+        : window.HTMLInputElement.prototype;
+      var desc = Object.getOwnPropertyDescriptor(proto, 'value');
+      if (desc && desc.set) {
+        desc.set.call(el, value);
+      } else {
+        el.value = value;
+      }
+    } catch (e) {
+      el.value = value;
+    }
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    el.dispatchEvent(new Event('blur', { bubbles: true }));
+  }
+
+  function scanUnansweredFields(container, includeOptionalText) {
+    var fields = [];
+    var counter = 0;
+
+    function nextId() {
+      counter += 1;
+      return 'sai_f_' + counter;
+    }
+
+    // 1. Text / number / email / tel / textarea inputs
+    var inputs = Array.prototype.slice.call(
+      container.querySelectorAll('input:not([type="hidden"]):not([type="file"]):not([type="search"]):not([type="radio"]):not([type="checkbox"]):not([type="submit"]):not([type="button"]), textarea')
+    );
+    for (var i = 0; i < inputs.length; i++) {
+      var inp = inputs[i];
+      if (!isVisible(inp) || inp.disabled || inp.readOnly) continue;
+      var val = normalize(inp.value || '');
+      if (val) continue;
+      var lbl = labelForControl(container, inp);
+      if (!lbl) continue;
+      var req = isControlRequired(inp, lbl);
+      if (!req && !includeOptionalText) continue;
+
+      var fid = nextId();
+      inp.setAttribute('data-sai-field-id', fid);
+      var inputType = (inp.getAttribute('type') || '').toLowerCase();
+      var kind = inp.tagName === 'TEXTAREA'
+        ? 'textarea'
+        : (inputType === 'number' || inp.getAttribute('inputmode') === 'numeric' || inp.getAttribute('inputmode') === 'decimal' ? 'number' : 'text');
+      fields.push({ id: fid, kind: kind, label: lbl, required: req });
+    }
+
+    // 2. Select dropdowns still on empty/placeholder
+    var selects = Array.prototype.slice.call(container.querySelectorAll('select'));
+    for (var j = 0; j < selects.length; j++) {
+      var sel = selects[j];
+      if (!isVisible(sel) || sel.disabled) continue;
+      var selectedOpt = sel.options && sel.selectedIndex >= 0 ? sel.options[sel.selectedIndex] : null;
+      var selVal = normalize(sel.value || '');
+      var selText = normalize(selectedOpt ? selectedOpt.text : '');
+      var isPlaceholder = !selVal || /^(select an option|select|اختر|اختيار|choose|--)/i.test(selText);
+      if (!isPlaceholder) continue;
+
+      var selLbl = labelForControl(container, sel) || 'قائمة اختيار';
+      var options = [];
+      for (var o = 0; o < sel.options.length; o++) {
+        var optTxt = normalize(sel.options[o].text || '');
+        if (optTxt && !/^(select an option|select|اختر|اختيار|choose|--)/i.test(optTxt)) {
+          options.push(optTxt);
+        }
+      }
+      if (options.length === 0) continue;
+
+      var sfid = nextId();
+      sel.setAttribute('data-sai-field-id', sfid);
+      fields.push({
+        id: sfid,
+        kind: 'select',
+        label: selLbl,
+        required: true,
+        options: options.slice(0, 25)
+      });
+    }
+
+    // 3. Radio groups without a selected choice
+    var groups = Array.prototype.slice.call(container.querySelectorAll('fieldset, [role="radiogroup"]'));
+    for (var k = 0; k < groups.length; k++) {
+      var grp = groups[k];
+      if (!isVisible(grp)) continue;
+      var radios = Array.prototype.slice.call(grp.querySelectorAll('input[type="radio"]'));
+      if (radios.length === 0) continue;
+      if (radios.some(function(r) { return r.checked; })) continue;
+
+      var legendEl = grp.querySelector('legend, h3, h4, span');
+      var qLabel = legendEl ? normalize(legendEl.innerText || legendEl.textContent || '') : '';
+      if (!qLabel) qLabel = normalize(grp.getAttribute('aria-label') || '') || 'سؤال اختيار متعدد';
+
+      var radioOptions = [];
+      for (var rIdx = 0; rIdx < radios.length; rIdx++) {
+        var rad = radios[rIdx];
+        var rLbl = labelForControl(grp, rad) || normalize(rad.value || '');
+        if (rLbl) radioOptions.push(rLbl);
+      }
+      if (radioOptions.length === 0) continue;
+
+      var rfid = nextId();
+      grp.setAttribute('data-sai-field-id', rfid);
+      fields.push({
+        id: rfid,
+        kind: 'radio',
+        label: qLabel.slice(0, 260),
+        required: true,
+        options: radioOptions.slice(0, 20)
+      });
+    }
+
+    // 4. Required unchecked checkboxes (skips optional "Follow company")
+    var checkboxes = Array.prototype.slice.call(container.querySelectorAll('input[type="checkbox"]'));
+    for (var c = 0; c < checkboxes.length; c++) {
+      var cb = checkboxes[c];
+      if (!isVisible(cb) || cb.disabled || cb.checked) continue;
+      var cbLbl = labelForControl(container, cb);
+      var cbReq = isControlRequired(cb, cbLbl);
+      if (!cbReq) continue;
+
+      var cfid = nextId();
+      cb.setAttribute('data-sai-field-id', cfid);
+      fields.push({
+        id: cfid,
+        kind: 'checkbox',
+        label: cbLbl || 'موافقة مطلوبة',
+        required: true
+      });
+    }
+
+    return fields.slice(0, 20);
+  }
+
+  function requestAnswersFromNativeAgent(jobTitle, company, fields) {
+    return new Promise(function(resolve) {
+      var reqId = 'req_' + Date.now() + '_' + Math.floor(Math.random() * 10000);
+      window.__SAI_PENDING_AGENT__ = window.__SAI_PENDING_AGENT__ || {};
+      var timer = setTimeout(function() {
+        delete window.__SAI_PENDING_AGENT__[reqId];
+        resolve([]);
+      }, 28000);
+
+      window.__SAI_PENDING_AGENT__[reqId] = function(answers) {
+        clearTimeout(timer);
+        delete window.__SAI_PENDING_AGENT__[reqId];
+        resolve(Array.isArray(answers) ? answers : []);
+      };
+
+      window.__SAI_RESOLVE_FORM_ANSWERS__ = function(id, answers) {
+        var fn = window.__SAI_PENDING_AGENT__ && window.__SAI_PENDING_AGENT__[id];
+        if (fn) fn(answers);
+      };
+
+      post({
+        type: 'FORM_QUESTIONS_REQUEST',
+        requestId: reqId,
+        jobTitle: jobTitle,
+        company: company,
+        fields: fields
+      });
+    });
+  }
+
+  function applyAnswersToContainer(container, fields, answers) {
+    var answerMap = {};
+    for (var i = 0; i < answers.length; i++) {
+      if (answers[i] && answers[i].id) {
+        answerMap[answers[i].id] = answers[i];
+      }
+    }
+
+    var filledCount = 0;
+    var unanswerableReason = null;
+
+    for (var j = 0; j < fields.length; j++) {
+      var f = fields[j];
+      var ans = answerMap[f.id];
+      if (!ans || !ans.canAnswer) {
+        if (f.required && !unanswerableReason) {
+          unanswerableReason = (ans && ans.skipReason) || ('سؤال يحتاج تدخلك: ' + f.label.slice(0, 70));
+        }
+        continue;
+      }
+
+      var el = container.querySelector('[data-sai-field-id="' + f.id + '"]');
+      if (!el) continue;
+
+      if (f.kind === 'text' || f.kind === 'number' || f.kind === 'textarea') {
+        var cleanVal = f.kind === 'number'
+          ? (String(ans.value || '').replace(/[^\\d.]/g, '') || String(ans.value || ''))
+          : String(ans.value || '');
+        if (!cleanVal) continue;
+        try { el.focus(); } catch (e) {}
+        setNativeInputValue(el, cleanVal);
+        filledCount += 1;
+      } else if (f.kind === 'select') {
+        var targetLower = normalize(ans.value).toLowerCase();
+        var matchedIdx = -1;
+        for (var o = 0; o < el.options.length; o++) {
+          var optTxt = normalize(el.options[o].text || '').toLowerCase();
+          var optVal = normalize(el.options[o].value || '').toLowerCase();
+          if (optTxt === targetLower || optVal === targetLower) {
+            matchedIdx = o;
+            break;
+          }
+        }
+        if (matchedIdx === -1) {
+          for (var o2 = 0; o2 < el.options.length; o2++) {
+            var optTxt2 = normalize(el.options[o2].text || '').toLowerCase();
+            if (optTxt2 && targetLower && (optTxt2.indexOf(targetLower) !== -1 || targetLower.indexOf(optTxt2) !== -1)) {
+              matchedIdx = o2;
+              break;
+            }
+          }
+        }
+        if (matchedIdx >= 0) {
+          el.selectedIndex = matchedIdx;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          filledCount += 1;
+        } else if (f.required && !unanswerableReason) {
+          unanswerableReason = 'لم يتطابق خيار القائمة للسؤال: ' + f.label.slice(0, 70);
+        }
+      } else if (f.kind === 'radio') {
+        var targetRadio = normalize(ans.value).toLowerCase();
+        var radios = Array.prototype.slice.call(el.querySelectorAll('input[type="radio"]'));
+        var chosen = null;
+        for (var r = 0; r < radios.length; r++) {
+          var rLabel = labelForControl(el, radios[r]).toLowerCase();
+          var rVal = normalize(radios[r].value || '').toLowerCase();
+          if (rLabel === targetRadio || rVal === targetRadio) {
+            chosen = radios[r];
+            break;
+          }
+        }
+        if (!chosen) {
+          for (var r2 = 0; r2 < radios.length; r2++) {
+            var rLabel2 = labelForControl(el, radios[r2]).toLowerCase();
+            if (rLabel2 && targetRadio && (rLabel2.indexOf(targetRadio) !== -1 || targetRadio.indexOf(rLabel2) !== -1)) {
+              chosen = radios[r2];
+              break;
+            }
+          }
+        }
+        if (chosen) {
+          var assocLabel = chosen.id ? el.querySelector('label[for="' + chosen.id.replace(/"/g, '\\\\"') + '"]') : chosen.closest('label');
+          if (assocLabel) {
+            assocLabel.click();
+          } else {
+            chosen.click();
+          }
+          chosen.checked = true;
+          chosen.dispatchEvent(new Event('change', { bubbles: true }));
+          filledCount += 1;
+        } else if (f.required && !unanswerableReason) {
+          unanswerableReason = 'لم يتطابق خيار السؤال: ' + f.label.slice(0, 70);
+        }
+      } else if (f.kind === 'checkbox') {
+        if (String(ans.value).toLowerCase() === 'true' && !el.checked) {
+          el.click();
+          if (!el.checked) {
+            el.checked = true;
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+          filledCount += 1;
+        }
+      }
+    }
+
+    return { filledCount: filledCount, unanswerableReason: unanswerableReason };
+  }
+`;
+
+/**
+ * Injected into LinkedIn Jobs search results page (Mobile Web + Desktop Web).
+ * Polls until SPA cards finish rendering, scrolls lightly to load cards, and extracts
+ * jobs across 3 resilient layers.
+ */
+export function buildExtractJobsScript(fallbackCity: string): string {
+  const cityLiteral = JSON.stringify(fallbackCity);
+  return `(async function() {
+  function post(payload) {
+    try {
+      window.ReactNativeWebView && window.ReactNativeWebView.postMessage(JSON.stringify(payload));
+    } catch (e) {}
+  }
+
+  function sleep(ms) {
+    return new Promise(function(resolve) { setTimeout(resolve, ms); });
+  }
+
+  function normalize(str) {
+    return String(str || '').replace(/\\s+/g, ' ').trim();
+  }
+
+  function hasSecurityChallenge() {
+    var href = (window.location.href || '').toLowerCase();
+    var bodyText = ((document.body && document.body.innerText) || '').toLowerCase();
+    var urlHit = /checkpoint|challenge|security-verification|captcha|restricted/.test(href);
+    var textHit = /security verification|unusual activity|verify your identity|account has been restricted|let's do a quick security check|تحقق أمني|تم تقييد|نشاط غير معتاد|أثبت أنك لست روبوت/.test(bodyText);
+    return urlHit || textHit;
+  }
+
+  function extractJobIdFromString(str) {
+    if (!str) return null;
+    var s = String(str);
+    var m1 = s.match(/\\/jobs\\/view\\/(?:[^/?#]*-)?(\\d{6,})/);
+    if (m1) return m1[1];
+    var m2 = s.match(/currentJobId=(\\d{6,})/);
+    if (m2) return m2[1];
+    var m3 = s.match(/jobPosting:(\\d{6,})/);
+    if (m3) return m3[1];
+    var m4 = s.match(/job[_-]?id["'=: ]+(\\d{6,})/i);
+    if (m4) return m4[1];
+    return null;
+  }
+
+  function isNoiseLine(line) {
+    return /^(التقدم السهل|التقديم السهل|easy apply|تم التقدم|تم التقديم|applied|مروّج|مروج|promoted|جديد|new|منذ\\s|\\d+\\s*(d|w|h|m|mo|day|week|hour|month)|جارٍ|جاري|actively reviewing|be an early applicant|كن من أوائل|توصيل سريع|×|x)$/i.test(line)
+      || /التقدم السهل|التقديم السهل|easy apply|مراجعة المتقدمين|actively reviewing|منذ\\s+\\d|ago$/i.test(line);
+  }
+
+  function parseCardDetails(container, fallbackTitle, fallbackCity) {
+    var rawText = (container && container.innerText) || '';
+    var alreadyApplied = /تم التقدم|تم التقديم|\\bapplied\\b/i.test(rawText);
+    var lines = rawText
+      .split('\\n')
+      .map(function(s) { return normalize(s); })
+      .filter(function(s) { return s.length >= 2 && s !== '×' && s !== '✕'; });
+
+    var meaningful = lines.filter(function(l) { return !isNoiseLine(l); });
+
+    var title = normalize(fallbackTitle);
+    if ((!title || title.length < 3 || isNoiseLine(title)) && meaningful.length >= 1) {
+      title = meaningful[0];
+    }
+    if (!title || title.length < 2) {
+      title = 'وظيفة على لنكد إن';
+    }
+
+    var company = 'شركة على لنكد إن';
+    for (var i = 0; i < meaningful.length; i++) {
+      if (meaningful[i] !== title && meaningful[i].length <= 80) {
+        company = meaningful[i];
+        break;
+      }
+    }
+
+    var city = fallbackCity;
+    for (var j = 0; j < meaningful.length; j++) {
+      var candidate = meaningful[j];
+      if (candidate !== title && candidate !== company && candidate.length <= 70) {
+        city = candidate;
+        break;
+      }
+    }
+
+    return {
+      title: title.slice(0, 120),
+      company: company.slice(0, 90),
+      city: city.slice(0, 80),
+      alreadyApplied: alreadyApplied
+    };
+  }
+
+  function scanJobs() {
+    var seen = {};
+    var jobs = [];
+
+    function pushJob(jobId, container, fallbackTitle, cardIndex) {
+      if (!jobId || seen[jobId]) return;
+      seen[jobId] = true;
+      var details = parseCardDetails(container, fallbackTitle, ${cityLiteral});
+      jobs.push({
+        jobExternalId: jobId,
+        title: details.title,
+        company: details.company,
+        city: details.city,
+        jobUrl: /^\\d+$/.test(jobId) ? ('https://www.linkedin.com/jobs/view/' + jobId + '/') : '',
+        alreadyApplied: details.alreadyApplied,
+        cardIndex: typeof cardIndex === 'number' ? cardIndex : undefined
+      });
+    }
+
+    // Layer 1: Anchor links (handles /jobs/view/123, /jobs/view/slug-123, currentJobId=123)
+    var links = Array.prototype.slice.call(
+      document.querySelectorAll('a[href*="/jobs/view/"], a[href*="currentJobId="], a[href*="jobPosting"]')
+    );
+    for (var i = 0; i < links.length; i++) {
+      var a = links[i];
+      var jobId = extractJobIdFromString(a.getAttribute('href') || a.href || '');
+      if (!jobId) continue;
+      var card = a.closest('li') || a.closest('[role="listitem"]') || a.closest('article') || a.parentElement;
+      var fallbackTitle = a.getAttribute('aria-label') || a.innerText || '';
+      pushJob(jobId, card, fallbackTitle);
+      if (jobs.length >= 25) return jobs;
+    }
+
+    // Layer 2: Data attributes used heavily on LinkedIn Mobile & Desktop SPA
+    var dataNodes = Array.prototype.slice.call(
+      document.querySelectorAll('[data-job-id], [data-occludable-job-id], [data-entity-urn*="jobPosting"], [data-urn*="jobPosting"]')
+    );
+    for (var k = 0; k < dataNodes.length; k++) {
+      var node = dataNodes[k];
+      var idFromAttr =
+        node.getAttribute('data-job-id') ||
+        node.getAttribute('data-occludable-job-id') ||
+        extractJobIdFromString(node.getAttribute('data-entity-urn') || node.getAttribute('data-urn') || '');
+      var cleanId = idFromAttr && String(idFromAttr).match(/(\\d{6,})/);
+      if (!cleanId) continue;
+      var heading = node.querySelector('h1, h2, h3, h4, strong, a');
+      var titleText = heading ? (heading.innerText || heading.textContent || '') : '';
+      pushJob(cleanId[1], node, titleText);
+      if (jobs.length >= 25) return jobs;
+    }
+
+    // Layer 3: Scan list items / mobile SPA job cards fallback
+    var listItems = Array.prototype.slice.call(
+      document.querySelectorAll('main li, ul li, [role="list"] [role="listitem"], article')
+    );
+    var cardCounter = 0;
+    for (var m = 0; m < listItems.length; m++) {
+      var li = listItems[m];
+      var text = normalize(li.innerText || '');
+      if (text.length < 15 || text.length > 600) continue;
+
+      var looksLikeJob =
+        /التقدم السهل|التقديم السهل|easy apply|تم التقدم|تم التقديم|مراجعة المتقدمين|actively reviewing|منذ\\s+\\d|\\bago\\b/i.test(text);
+      if (!looksLikeJob) continue;
+
+      var embeddedId = extractJobIdFromString(li.innerHTML || '');
+      if (embeddedId) {
+        var h = li.querySelector('h1, h2, h3, h4, strong, a');
+        pushJob(embeddedId, li, h ? h.innerText : '');
+      } else {
+        li.setAttribute('data-sai-card-index', String(cardCounter));
+        var h2 = li.querySelector('h1, h2, h3, h4, strong, span, div');
+        pushJob('card_' + cardCounter, li, h2 ? h2.innerText : '', cardCounter);
+        cardCounter += 1;
+      }
+      if (jobs.length >= 25) return jobs;
+    }
+
+    return jobs;
+  }
+
+  post({ type: 'SCRIPT_PROGRESS', message: 'جاري قراءة قائمة الوظائف من صفحة لنكد إن...' });
+
+  var found = [];
+  for (var attempt = 0; attempt < 20; attempt++) {
+    if (hasSecurityChallenge()) {
+      post({ type: 'SECURITY_STOP', reason: 'ظهر تحقق أمني أو كابتشا أو رسالة تقييد في صفحة البحث' });
+      return;
+    }
+
+    found = scanJobs();
+    if (found.length > 0) {
+      await sleep(1000);
+      var refreshed = scanJobs();
+      if (refreshed.length >= found.length) found = refreshed;
+      break;
+    }
+
+    if (attempt === 4 || attempt === 9) {
+      try { window.scrollBy(0, 420); } catch (e) {}
+    }
+    await sleep(650);
+  }
+
+  try { window.scrollTo(0, 0); } catch (e) {}
+
+  post({
+    type: 'JOBS_EXTRACTED',
+    jobs: found,
+    debugNote: found.length === 0 ? 'لم تُرصد بطاقات وظائف بعد انتظار تحميل الصفحة' : undefined
+  });
+})();
+true;`;
+}
+
+/**
+ * Clicks a tagged mobile job card (Layer 3 fallback) when a search result card
+ * had no direct href/data-job-id in the DOM.
+ */
+export function buildClickCardIndexScript(cardIndex: number): string {
+  return `(function() {
+  var el = document.querySelector('[data-sai-card-index="${Math.floor(cardIndex)}"]');
+  if (el) {
+    el.scrollIntoView({ behavior: 'instant', block: 'center' });
+    var clickable = el.querySelector('a, button:not([aria-label*="dismiss" i]):not([aria-label*="إغلاق"]), h3, h2, strong') || el;
+    clickable.click();
+  }
+})();
+true;`;
+}
+
+/**
+ * Injected into an individual LinkedIn job page (/jobs/view/<id>/ or opened card).
+ * Uses the AI Form Agent to read and answer Easy Apply screening questions automatically
+ * when aiFormAgentEnabled is true, while maintaining strict security stops and CV fidelity.
+ */
+export function buildProcessCurrentJobScript(options: {
+  dryRun: boolean;
+  aiFormAgentEnabled: boolean;
+  excludedKeywords: string[];
+  knownTitle?: string;
+  knownCompany?: string;
+}): string {
+  const dryRunLiteral = JSON.stringify(Boolean(options.dryRun));
+  const aiEnabledLiteral = JSON.stringify(Boolean(options.aiFormAgentEnabled));
+  const excludedLiteral = JSON.stringify(options.excludedKeywords);
+  const knownTitleLiteral = JSON.stringify(options.knownTitle || '');
+  const knownCompanyLiteral = JSON.stringify(options.knownCompany || '');
+
+  return `(async function() {
+  var DRY_RUN = ${dryRunLiteral};
+  var AI_ENABLED = ${aiEnabledLiteral};
+  var EXCLUDED = ${excludedLiteral};
+  var KNOWN_TITLE = ${knownTitleLiteral};
+  var KNOWN_COMPANY = ${knownCompanyLiteral};
+
+  ${SHARED_FORM_DOM_HELPERS}
+
+  function currentJobIdFromUrl() {
+    var href = window.location.href || '';
+    var m = href.match(/\\/jobs\\/view\\/(?:[^/?#]*-)?(\\d{6,})/) || href.match(/currentJobId=(\\d{6,})/);
+    return m ? m[1] : undefined;
+  }
+
   function detectSecurityIssue() {
     var href = (window.location.href || '').toLowerCase();
     var bodyText = ((document.body && document.body.innerText) || '').toLowerCase();
@@ -193,135 +706,210 @@ export function buildProcessCurrentJobScript(options: {
     return null;
   }
 
-  function findButtonByMatcher(root, pattern) {
+  function isFilterChip(el) {
+    if (!el) return false;
+    if (el.getAttribute('aria-pressed') !== null || el.getAttribute('aria-checked') !== null) {
+      return true;
+    }
+    if (el.closest('nav, [role="tablist"], [role="menubar"]')) {
+      return true;
+    }
+    return false;
+  }
+
+  function findActionElement(root, pattern, includeLinks) {
     var scope = root || document;
-    var buttons = Array.prototype.slice.call(scope.querySelectorAll('button, [role="button"]'));
-    for (var i = 0; i < buttons.length; i++) {
-      var btn = buttons[i];
-      if (!isVisible(btn) || btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
-      var label = normalize(btn.getAttribute('aria-label') || '');
-      var text = normalize(btn.innerText || btn.textContent || '');
+    var selector = includeLinks ? 'button, a, [role="button"]' : 'button, [role="button"]';
+    var items = Array.prototype.slice.call(scope.querySelectorAll(selector));
+    for (var i = 0; i < items.length; i++) {
+      var el = items[i];
+      if (!isVisible(el) || el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+      if (root === document && isFilterChip(el)) continue;
+      var label = normalize(el.getAttribute('aria-label') || '');
+      var text = normalize(el.innerText || el.textContent || '');
       if (pattern.test(label) || pattern.test(text)) {
-        return btn;
+        return el;
       }
     }
     return null;
   }
 
+  function clickSafely(el) {
+    if (!el) return;
+    try { el.scrollIntoView({ behavior: 'instant', block: 'center' }); } catch (e) {}
+    try { el.focus && el.focus(); } catch (e) {}
+    try { el.click(); } catch (e) {}
+  }
+
   async function dismissModalSafely() {
-    var closeBtn = findButtonByMatcher(document, /^(dismiss|close|إغلاق|اغلاق)/i) ||
-      findButtonByMatcher(document, /dismiss|إغلاق/i);
+    var closeBtn = findActionElement(document, /^(dismiss|close|done|إغلاق|اغلاق|تم)$/i, false) ||
+      findActionElement(document, /dismiss|close modal|إغلاق|اغلاق/i, false);
     if (closeBtn) {
-      closeBtn.click();
+      clickSafely(closeBtn);
       await sleep(700);
-      var discardBtn = findButtonByMatcher(document, /^(discard|تجاهل|حذف المسودة)/i) ||
-        findButtonByMatcher(document, /discard|تجاهل/i);
+      var discardBtn = findActionElement(document, /^(discard|تجاهل|حذف المسودة|حذف)$/i, false) ||
+        findActionElement(document, /discard|تجاهل/i, false);
       if (discardBtn) {
-        discardBtn.click();
+        clickSafely(discardBtn);
         await sleep(500);
       }
     }
   }
 
-  function detectExtraQuestionsInDialog(dialog) {
-    if (!dialog) return null;
+  function getActiveApplyContainer() {
+    var modal = document.querySelector('[role="dialog"], [aria-modal="true"]');
+    if (modal && isVisible(modal)) return modal;
 
-    // 1. Check empty text/number/textarea inputs (ignoring pre-filled phone/email/search/file)
-    var inputs = Array.prototype.slice.call(
-      dialog.querySelectorAll('input:not([type="hidden"]):not([type="file"]):not([type="search"]):not([type="radio"]):not([type="checkbox"]), textarea')
-    );
-    for (var i = 0; i < inputs.length; i++) {
-      var inp = inputs[i];
-      if (!isVisible(inp) || inp.disabled || inp.readOnly) continue;
-      var val = normalize(inp.value || '');
-      if (!val) {
-        return 'يوجد حقل سؤال إضافي فارغ في النموذج';
+    var forms = Array.prototype.slice.call(document.querySelectorAll('form'));
+    for (var i = 0; i < forms.length; i++) {
+      var f = forms[i];
+      if (!isVisible(f)) continue;
+      if (
+        findActionElement(f, /submit application|إرسال الطلب|تقديم الطلب|review|مراجعة|next|التالي|متابعة|continue/i, false)
+      ) {
+        return f;
       }
     }
 
-    // 2. Check dropdown selects that are empty or still on default placeholder
-    var selects = Array.prototype.slice.call(dialog.querySelectorAll('select'));
-    for (var j = 0; j < selects.length; j++) {
-      var sel = selects[j];
-      if (!isVisible(sel) || sel.disabled) continue;
-      var selectedOpt = sel.options && sel.selectedIndex >= 0 ? sel.options[sel.selectedIndex] : null;
-      var selVal = normalize(sel.value || '');
-      var selText = normalize(selectedOpt ? selectedOpt.text : '');
-      if (!selVal || /^(select an option|اختر|choose|--)/i.test(selText)) {
-        return 'توجد قائمة اختيار سؤال إضافي بدون إجابة';
-      }
-    }
-
-    // 3. Check radio groups without any checked choice (ignore resume radio selector)
-    var fieldsets = Array.prototype.slice.call(dialog.querySelectorAll('fieldset, [role="radiogroup"]'));
-    for (var k = 0; k < fieldsets.length; k++) {
-      var fs = fieldsets[k];
-      if (!isVisible(fs)) continue;
-      var radios = Array.prototype.slice.call(fs.querySelectorAll('input[type="radio"]'));
-      if (radios.length > 0) {
-        var anyChecked = radios.some(function(r) { return r.checked; });
-        if (!anyChecked) {
-          return 'يوجد سؤال اختيار متعدد بدون إجابة';
-        }
-      }
-    }
-
-    // 4. Check required unchecked checkboxes
-    var checkboxes = Array.prototype.slice.call(dialog.querySelectorAll('input[type="checkbox"]'));
-    for (var c = 0; c < checkboxes.length; c++) {
-      var cb = checkboxes[c];
-      if (!isVisible(cb) || cb.disabled) continue;
-      var isReq = cb.required || cb.getAttribute('aria-required') === 'true';
-      if (isReq && !cb.checked) {
-        return 'يوجد مربع موافقة أو سؤال إلزامي يحتاج تدخلك';
-      }
-    }
-
-    // 5. Check visible validation error messages
-    var alertEl = dialog.querySelector('[role="alert"]');
-    if (alertEl && isVisible(alertEl) && normalize(alertEl.innerText).length > 3) {
-      return 'طلب النموذج إجابة إضافية: ' + normalize(alertEl.innerText).slice(0, 80);
+    if (/\\/apply\\b/i.test(window.location.href || '')) {
+      return document.querySelector('main') || document.body;
     }
 
     return null;
   }
 
-  try {
-    await sleep(2400);
+  function findVisibleValidationAlert(container) {
+    if (!container) return null;
+    var alerts = Array.prototype.slice.call(container.querySelectorAll('[role="alert"], [aria-invalid="true"]'));
+    for (var i = 0; i < alerts.length; i++) {
+      var al = alerts[i];
+      if (!isVisible(al)) continue;
+      var txt = normalize(al.innerText || '');
+      if (al.getAttribute('role') === 'alert' && txt.length > 3) {
+        return txt.slice(0, 90);
+      }
+      if (al.getAttribute('aria-invalid') === 'true') {
+        return labelForControl(container, al) || 'حقل إلزامي بدون إجابة صالحة';
+      }
+    }
+    return null;
+  }
 
-    var secErr = detectSecurityIssue();
-    if (secErr) {
-      post({ type: 'SECURITY_STOP', reason: secErr });
-      return;
+  try {
+    post({ type: 'SCRIPT_PROGRESS', message: 'جاري فتح تفاصيل الوظيفة وفحص زر التقديم...' });
+
+    var easyApplyBtn = null;
+    var externalApplyBtn = null;
+    var alreadyAppliedHit = false;
+
+    for (var w = 0; w < 18; w++) {
+      var secErr = detectSecurityIssue();
+      if (secErr) {
+        post({ type: 'SECURITY_STOP', reason: secErr });
+        return;
+      }
+
+      var mainScope = document.querySelector('main') || document.body;
+      var topText = normalize((mainScope && mainScope.innerText) || '').slice(0, 900);
+
+      if (/تم التقدم|تم التقديم|تقدمت لهذه الوظيفة|application submitted|\\bapplied\\s+(\\d+|on|today|yesterday|just now)/i.test(topText)) {
+        alreadyAppliedHit = true;
+        break;
+      }
+
+      easyApplyBtn = findActionElement(
+        document,
+        /easy apply|التقدم السهل|التقديم السهل|تقدم سهل/i,
+        true
+      );
+      if (easyApplyBtn) break;
+
+      externalApplyBtn = findActionElement(
+        document,
+        /^(apply|apply now|تقدم|تقدم الآن|التقدم|التقديم)$/i,
+        true
+      ) || findActionElement(
+        document,
+        /apply on company|التقدم على موقع|تقدم عبر موقع/i,
+        true
+      );
+      if (externalApplyBtn && w >= 5) break;
+
+      await sleep(550);
     }
 
-    // Check excluded keywords against page text
-    var pageText = ((document.body && document.body.innerText) || '').toLowerCase();
+    var resolvedJobId = currentJobIdFromUrl();
+    var h1El = document.querySelector('h1');
+    var headingTitle = normalize((h1El && h1El.innerText) || KNOWN_TITLE || '');
+    var lowerTitle = headingTitle.toLowerCase();
+
     for (var e = 0; e < EXCLUDED.length; e++) {
       var kw = String(EXCLUDED[e] || '').trim();
-      if (kw && pageText.indexOf(kw.toLowerCase()) !== -1) {
-        post({ type: 'JOB_SKIPPED', reason: 'تم التخطي لوجود كلمة مستبعدة: «' + kw + '»' });
+      if (kw && lowerTitle.indexOf(kw.toLowerCase()) !== -1) {
+        post({
+          type: 'JOB_SKIPPED',
+          reason: 'تم التخطي لوجود كلمة مستبعدة في المسمى: «' + kw + '»',
+          resolvedJobId: resolvedJobId
+        });
         return;
       }
     }
 
-    // Check if LinkedIn already marks this vacancy as Applied
-    if (/\\bapplied\\s+\\d+|تم التقديم منذ/i.test(pageText)) {
-      post({ type: 'JOB_SKIPPED', reason: 'سبق التقديم على هذه الوظيفة في حسابك' });
+    if (alreadyAppliedHit) {
+      post({
+        type: 'JOB_SKIPPED',
+        reason: 'سبق التقديم على هذه الوظيفة في حسابك',
+        resolvedJobId: resolvedJobId
+      });
       return;
     }
 
-    // Locate Easy Apply button strictly by aria-label or button text
-    var easyApplyBtn = findButtonByMatcher(document, /easy apply|التقديم السهل/i);
     if (!easyApplyBtn) {
-      post({ type: 'JOB_SKIPPED', reason: 'لا يوجد زر التقديم السهل (Easy Apply) لهذه الوظيفة' });
+      if (externalApplyBtn) {
+        var extHref = externalApplyBtn.getAttribute('href') || '';
+        post({
+          type: 'JOB_EXTERNAL_APPLY',
+          reason: 'تقديم خارجي عبر موقع الشركة — اضغط «افتح الوظيفة» ثم «عبّئ النموذج (AI)» لإكماله',
+          externalUrl: extHref && /^https?:\\/\\//i.test(extHref) ? extHref : undefined,
+          resolvedJobId: resolvedJobId
+        });
+        return;
+      }
+      post({
+        type: 'JOB_SKIPPED',
+        reason: 'لا يوجد زر «التقدم السهل» متاح لهذه الوظيفة حالياً',
+        resolvedJobId: resolvedJobId
+      });
       return;
     }
 
-    easyApplyBtn.click();
-    await sleep(1600);
+    post({ type: 'SCRIPT_PROGRESS', message: 'جاري ضغط زر «التقدم السهل»...' });
+    clickSafely(easyApplyBtn);
 
-    for (var step = 0; step < 6; step++) {
+    var container = null;
+    for (var openWait = 0; openWait < 12; openWait++) {
+      await sleep(500);
+      var openSec = detectSecurityIssue();
+      if (openSec) {
+        post({ type: 'SECURITY_STOP', reason: openSec });
+        return;
+      }
+      container = getActiveApplyContainer();
+      if (container) break;
+    }
+
+    if (!container) {
+      post({
+        type: 'JOB_FAILED',
+        reason: 'تم ضغط «التقدم السهل» ولم تُفتح نافذة النموذج',
+        resolvedJobId: resolvedJobId
+      });
+      return;
+    }
+
+    var aiAnswersUsedCount = 0;
+
+    for (var step = 1; step <= 8; step++) {
       var stepSec = detectSecurityIssue();
       if (stepSec) {
         await dismissModalSafely();
@@ -329,77 +917,253 @@ export function buildProcessCurrentJobScript(options: {
         return;
       }
 
-      var dialog = document.querySelector('[role="dialog"]');
-      if (!dialog) {
-        post({ type: 'JOB_FAILED', reason: 'لم تُفتح نافذة التقديم السهل' });
-        return;
-      }
-
-      // Check for any additional questions — STRICTLY NO GUESSING
-      var extraQuestionReason = detectExtraQuestionsInDialog(dialog);
-      if (extraQuestionReason) {
-        await dismissModalSafely();
+      container = getActiveApplyContainer();
+      if (!container) {
+        var afterCloseText = normalize((document.body && document.body.innerText) || '');
+        if (/تم إرسال طلبك|تم التقدم|application sent|application submitted/i.test(afterCloseText)) {
+          post({
+            type: 'JOB_APPLIED',
+            reason: aiAnswersUsedCount > 0
+              ? ('تم التقديم بنجاح بعد إجابة الوكيل الذكي على ' + aiAnswersUsedCount + ' حقول من سيرتك')
+              : 'تم التقديم بنجاح بسيرتك المحفوظة في لنكد إن',
+            resolvedJobId: resolvedJobId
+          });
+          return;
+        }
         post({
-          type: 'JOB_MANUAL_REQUIRED',
-          reason: 'تحتاج تدخل يدوي: ' + extraQuestionReason
+          type: 'JOB_FAILED',
+          reason: 'أُغلقت نافذة التقديم بشكل غير متوقع قبل الإرسال',
+          resolvedJobId: resolvedJobId
         });
         return;
       }
 
-      // Check for Submit button by aria-label or text
-      var submitBtn = findButtonByMatcher(dialog, /submit application|إرسال الطلب|تقديم الطلب/i);
+      // 1. Scan unanswered questions in this step
+      var unansweredFields = scanUnansweredFields(container, false);
+      if (unansweredFields.length > 0) {
+        if (!AI_ENABLED) {
+          await dismissModalSafely();
+          post({
+            type: 'JOB_MANUAL_REQUIRED',
+            reason: 'تحتاج تدخل يدوي: ' + unansweredFields[0].label.slice(0, 70),
+            resolvedJobId: resolvedJobId
+          });
+          return;
+        }
+
+        post({
+          type: 'SCRIPT_PROGRESS',
+          message: 'الوكيل الذكي يقرأ ' + unansweredFields.length + ' أسئلة ويجهّز الإجابات من سيرتك...'
+        });
+
+        var agentAnswers = await requestAnswersFromNativeAgent(
+          headingTitle || KNOWN_TITLE,
+          KNOWN_COMPANY,
+          unansweredFields
+        );
+
+        var appliedRes = applyAnswersToContainer(container, unansweredFields, agentAnswers);
+        aiAnswersUsedCount += appliedRes.filledCount;
+        await sleep(600);
+
+        if (appliedRes.unanswerableReason) {
+          await dismissModalSafely();
+          post({
+            type: 'JOB_MANUAL_REQUIRED',
+            reason: 'تحتاج تدخل يدوي: ' + appliedRes.unanswerableReason,
+            resolvedJobId: resolvedJobId
+          });
+          return;
+        }
+      }
+
+      // 2. Check for Submit button (Arabic + English)
+      var submitBtn = findActionElement(
+        container,
+        /submit application|إرسال الطلب|تقديم الطلب|إرسال التقديم|^إرسال$|^submit$/i,
+        false
+      );
       if (submitBtn) {
         if (DRY_RUN) {
           await dismissModalSafely();
           post({
             type: 'JOB_DRY_RUN_OK',
-            reason: 'نجحت التجربة — النموذج جاهز بسيرتك المحفوظة بدون أسئلة إضافية (لم يتم الإرسال)'
+            reason: aiAnswersUsedCount > 0
+              ? ('نجحت التجربة — أجاب الوكيل الذكي على ' + aiAnswersUsedCount + ' أسئلة ووصل لزر الإرسال (لم يتم الإرسال)')
+              : 'نجحت التجربة — النموذج جاهز بسيرتك المحفوظة بدون أسئلة إضافية (لم يتم الإرسال)',
+            resolvedJobId: resolvedJobId
           });
           return;
         }
 
-        submitBtn.click();
-        await sleep(2400);
+        post({ type: 'SCRIPT_PROGRESS', message: 'جاري إرسال الطلب بسيرتك المحفوظة...' });
+        clickSafely(submitBtn);
 
-        var afterSec = detectSecurityIssue();
-        if (afterSec) {
-          post({ type: 'SECURITY_STOP', reason: afterSec });
-          return;
+        for (var confirmWait = 0; confirmWait < 10; confirmWait++) {
+          await sleep(500);
+          var afterSec = detectSecurityIssue();
+          if (afterSec) {
+            post({ type: 'SECURITY_STOP', reason: afterSec });
+            return;
+          }
+          var bodyNow = normalize((document.body && document.body.innerText) || '');
+          if (/تم إرسال طلبك|application sent|application submitted|تم التقدم/i.test(bodyNow)) {
+            break;
+          }
         }
 
         await dismissModalSafely();
         post({
           type: 'JOB_APPLIED',
-          reason: 'تم التقديم بنجاح بسيرتك المحفوظة في لنكد إن بدون أي تعديل'
+          reason: aiAnswersUsedCount > 0
+            ? ('تم التقديم بنجاح (أجاب الوكيل الذكي على ' + aiAnswersUsedCount + ' أسئلة من سيرتك)')
+            : 'تم التقديم بنجاح بسيرتك المحفوظة في لنكد إن بدون أي تعديل',
+          resolvedJobId: resolvedJobId
         });
         return;
       }
 
-      // Otherwise advance to Review or Next step
-      var nextBtn = findButtonByMatcher(dialog, /review|مراجعة|continue to next step|next|التالي/i);
+      // 3. Advance to Review / Next / Continue step
+      var nextBtn = findActionElement(
+        container,
+        /review your application|review|مراجعة الطلب|مراجعة|continue to next step|continue|next|التالي|متابعة/i,
+        false
+      );
       if (!nextBtn) {
         await dismissModalSafely();
         post({
           type: 'JOB_MANUAL_REQUIRED',
-          reason: 'تحتاج تدخل يدوي: خطوة غير قياسية داخل نموذج التقديم'
+          reason: 'تحتاج تدخل يدوي: خطوة غير قياسية داخل نموذج التقديم',
+          resolvedJobId: resolvedJobId
         });
         return;
       }
 
-      nextBtn.click();
-      await sleep(1400);
+      post({ type: 'SCRIPT_PROGRESS', message: 'الخطوة ' + step + ': جاري الانتقال للتالي / المراجعة...' });
+      var beforeFingerprint = normalize(container.innerText || '').slice(0, 300);
+      clickSafely(nextBtn);
+      await sleep(1600);
+
+      // If LinkedIn surfaced a validation error on an unlabelled field, let AI try once more!
+      var updatedContainer = getActiveApplyContainer();
+      if (updatedContainer) {
+        var alertMsg = findVisibleValidationAlert(updatedContainer);
+        if (alertMsg && AI_ENABLED) {
+          var retryFields = scanUnansweredFields(updatedContainer, true);
+          if (retryFields.length > 0) {
+            post({ type: 'SCRIPT_PROGRESS', message: 'الوكيل الذكي يكمّل الحقول المتبقية...' });
+            var retryAnswers = await requestAnswersFromNativeAgent(
+              headingTitle || KNOWN_TITLE,
+              KNOWN_COMPANY,
+              retryFields
+            );
+            var retryApplied = applyAnswersToContainer(updatedContainer, retryFields, retryAnswers);
+            aiAnswersUsedCount += retryApplied.filledCount;
+            await sleep(600);
+            if (!retryApplied.unanswerableReason && retryApplied.filledCount > 0) {
+              var retryNext = findActionElement(
+                updatedContainer,
+                /review your application|review|مراجعة الطلب|مراجعة|continue to next step|continue|next|التالي|متابعة/i,
+                false
+              );
+              if (retryNext) {
+                clickSafely(retryNext);
+                await sleep(1500);
+              }
+            }
+          }
+        }
+
+        var finalContainer = getActiveApplyContainer();
+        if (finalContainer) {
+          var stillAlert = findVisibleValidationAlert(finalContainer);
+          var afterFingerprint = normalize(finalContainer.innerText || '').slice(0, 300);
+          if (stillAlert || afterFingerprint === beforeFingerprint) {
+            await dismissModalSafely();
+            post({
+              type: 'JOB_MANUAL_REQUIRED',
+              reason: 'تحتاج تدخل يدوي: ' + (stillAlert || 'توقف النموذج عند سؤال يتطلب إجابتك'),
+              resolvedJobId: resolvedJobId
+            });
+            return;
+          }
+        }
+      }
     }
 
     await dismissModalSafely();
     post({
       type: 'JOB_MANUAL_REQUIRED',
-      reason: 'تحتاج تدخل يدوي: النموذج أطول من الخطوات القياسية'
+      reason: 'تحتاج تدخل يدوي: النموذج أطول من الخطوات القياسية',
+      resolvedJobId: resolvedJobId
     });
   } catch (err) {
     await dismissModalSafely();
     post({
       type: 'JOB_FAILED',
       reason: 'تعذر معالجة النموذج: ' + (err && err.message ? err.message : 'خطأ غير متوقع')
+    });
+  }
+})();
+true;`;
+}
+
+/**
+ * On-demand 1-tap AI Form Agent filler for ANY manual or external company
+ * job application form currently open inside the WebView.
+ * Reads all visible empty fields, asks the AI Form Agent grounded in the user's CV,
+ * fills them automatically, and leaves final review/Submit to the user!
+ */
+export function buildFillCurrentPageFormScript(): string {
+  return `(async function() {
+  ${SHARED_FORM_DOM_HELPERS}
+
+  try {
+    var root = document.querySelector('[role="dialog"], [aria-modal="true"]') ||
+      document.querySelector('form') ||
+      document.querySelector('main') ||
+      document.body;
+
+    var fields = scanUnansweredFields(root, true);
+    if (fields.length === 0) {
+      post({
+        type: 'PAGE_FORM_FILLED',
+        filledCount: 0,
+        skippedCount: 0,
+        summary: 'لم تُرصد حقول فارغة للتعبئة في الصفحة الحالية.'
+      });
+      return;
+    }
+
+    var pageTitle = normalize(
+      (document.querySelector('h1') && document.querySelector('h1').innerText) ||
+      document.title ||
+      'طلب توظيف'
+    ).slice(0, 120);
+
+    post({
+      type: 'SCRIPT_PROGRESS',
+      message: 'الوكيل الذكي يقرأ ' + fields.length + ' حقول في النموذج الحالي...'
+    });
+
+    var answers = await requestAnswersFromNativeAgent(pageTitle, window.location.hostname || '', fields);
+    var res = applyAnswersToContainer(root, fields, answers);
+    var skipped = Math.max(0, fields.length - res.filledCount);
+
+    post({
+      type: 'PAGE_FORM_FILLED',
+      filledCount: res.filledCount,
+      skippedCount: skipped,
+      summary: res.filledCount > 0
+        ? ('عبّأ الوكيل الذكي ' + res.filledCount + ' حقول بنجاح' + (skipped > 0 ? (' (وبقي ' + skipped + ' تحتاج مراجعتك)') : ' — راجع النموذج واضغط إرسال!'))
+        : (res.unanswerableReason || 'لم يتمكن الوكيل من تعبئة هذه الحقول تلقائياً.')
+    });
+  } catch (err) {
+    post({
+      type: 'PAGE_FORM_FILLED',
+      filledCount: 0,
+      skippedCount: 0,
+      summary: 'تعذر قراءة حقول الصفحة الحالية.'
     });
   }
 })();

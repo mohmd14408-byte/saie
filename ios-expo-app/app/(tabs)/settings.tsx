@@ -133,6 +133,177 @@ export default function SettingsScreen() {
         </View>
       </View>
 
+      {/* AI Form Agent & Candidate Fixed Answers */}
+      <View style={styles.card}>
+        <Text style={styles.sectionTitle}>الوكيل الذكي وإجاباتي الثابتة</Text>
+
+        <View style={styles.switchRow}>
+          <Controller
+            control={control}
+            name="aiFormAgentEnabled"
+            render={({ field: { onChange, value } }) => (
+              <Switch
+                value={value}
+                onValueChange={onChange}
+                trackColor={{ false: '#cbd5e1', true: '#059669' }}
+              />
+            )}
+          />
+          <View style={styles.switchTextWrap}>
+            <Text style={styles.switchTitle}>تفعيل الوكيل الذكي (AI Form Agent)</Text>
+            <Text style={styles.switchDesc}>
+              يقرأ أسئلة التقدم السهل والنماذج اليدوية ويجاوب عليها تلقائياً بدقة من سيرتك الذاتية وإجاباتك بالأسفل.
+            </Text>
+          </View>
+        </View>
+
+        <View style={styles.divider} />
+
+        <View style={styles.field}>
+          <Text style={styles.label}>سنوات الخبرة</Text>
+          <Controller
+            control={control}
+            name="yearsOfExperience"
+            render={({ field: { onChange, value } }) => (
+              <TextInput
+                style={styles.input}
+                value={value}
+                onChangeText={onChange}
+                keyboardType="number-pad"
+                placeholder="2"
+                textAlign="right"
+              />
+            )}
+          />
+        </View>
+
+        <View style={styles.field}>
+          <Text style={styles.label}>الراتب المتوقع (ريال سعودي)</Text>
+          <Controller
+            control={control}
+            name="expectedSalarySar"
+            render={({ field: { onChange, value } }) => (
+              <TextInput
+                style={styles.input}
+                value={value}
+                onChangeText={onChange}
+                keyboardType="number-pad"
+                placeholder="7000"
+                textAlign="right"
+              />
+            )}
+          />
+        </View>
+
+        <View style={styles.field}>
+          <Text style={styles.label}>فترة الإشعار / الجاهزية للمباشرة</Text>
+          <Controller
+            control={control}
+            name="noticePeriod"
+            render={({ field: { onChange, value } }) => (
+              <TextInput
+                style={styles.input}
+                value={value}
+                onChangeText={onChange}
+                placeholder="فوري / متاح مباشرة"
+                textAlign="right"
+              />
+            )}
+          />
+        </View>
+
+        <View style={styles.field}>
+          <Text style={styles.label}>الجنسية</Text>
+          <Controller
+            control={control}
+            name="nationality"
+            render={({ field: { onChange, value } }) => (
+              <TextInput
+                style={styles.input}
+                value={value}
+                onChangeText={onChange}
+                placeholder="سعودي"
+                textAlign="right"
+              />
+            )}
+          />
+        </View>
+
+        <View style={styles.field}>
+          <Text style={styles.label}>مستوى اللغة الإنجليزية</Text>
+          <Controller
+            control={control}
+            name="englishLevel"
+            render={({ field: { onChange, value } }) => (
+              <TextInput
+                style={styles.input}
+                value={value}
+                onChangeText={onChange}
+                placeholder="جيد جداً"
+                textAlign="right"
+              />
+            )}
+          />
+        </View>
+
+        <View style={styles.field}>
+          <Text style={styles.label}>رقم الجوال للنماذج اليدوية (اختياري)</Text>
+          <Controller
+            control={control}
+            name="phone"
+            render={({ field: { onChange, value } }) => (
+              <TextInput
+                style={styles.input}
+                value={value}
+                onChangeText={onChange}
+                keyboardType="phone-pad"
+                placeholder="05XXXXXXXX"
+                textAlign="right"
+              />
+            )}
+          />
+        </View>
+
+        <View style={styles.field}>
+          <Text style={styles.label}>البريد الإلكتروني للنماذج اليدوية (اختياري)</Text>
+          <Controller
+            control={control}
+            name="email"
+            render={({ field: { onChange, value } }) => (
+              <TextInput
+                style={styles.input}
+                value={value}
+                onChangeText={onChange}
+                keyboardType="email-address"
+                autoCapitalize="none"
+                placeholder="name@example.com"
+                textAlign="right"
+              />
+            )}
+          />
+        </View>
+
+        <View style={styles.switchRow}>
+          <Controller
+            control={control}
+            name="willingToRelocate"
+            render={({ field: { onChange, value } }) => (
+              <Switch
+                value={value}
+                onValueChange={onChange}
+                trackColor={{ false: '#cbd5e1', true: '#059669' }}
+              />
+            )}
+          />
+          <View style={styles.switchTextWrap}>
+            <Text style={styles.switchTitle}>مستعد للعمل الحضوري أو الانتقال</Text>
+            <Text style={styles.switchDesc}>
+              يستخدمها الوكيل عند الإجابة على أسئلة الدوام من مقر الشركة أو الانتقال.
+            </Text>
+          </View>
+        </View>
+      </View>
+
       {/* Run Mode & Automation Controls */}
       <View style={styles.card}>
         <Text style={styles.sectionTitle}>وضع التشغيل والأتمتة الصباحية</Text>
@@ -153,6 +324,28 @@ export default function SettingsScreen() {
             <Text style={styles.switchTitle}>وضع التجربة (بدون إرسال)</Text>
             <Text style={styles.switchDesc}>
               يفحص الوظائف والنماذج ويعرض النتيجة في السجل دون إرسال الطلب فعلياً.
+            </Text>
+          </View>
+        </View>
+
+        <View style={styles.divider} />
+
+        <View style={styles.switchRow}>
+          <Controller
+            control={control}
+            name="includeExternalJobs"
+            render={({ field: { onChange, value } }) => (
+              <Switch
+                value={value}
+                onValueChange={onChange}
+                trackColor={{ false: '#cbd5e1', true: '#059669' }}
+              />
+            )}
+          />
+          <View style={styles.switchTextWrap}>
+            <Text style={styles.switchTitle}>شمل وظائف التقديم الخارجي (يدوي)</Text>
+            <Text style={styles.switchDesc}>
+              يقدّم آلياً على وظائف التقدم السهل ويحفظ روابط الوظائف الخارجية في السجل لفتحها وتعبئتها بالوكيل الذكي.
             </Text>
           </View>
         </View>

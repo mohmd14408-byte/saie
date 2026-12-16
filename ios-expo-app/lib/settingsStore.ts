@@ -13,7 +13,17 @@ export const settingsSchema = z.object({
     .min(1, 'الحد الأدنى 1')
     .max(50, 'الحد الأقصى 50'),
   dryRunMode: z.boolean(),
+  includeExternalJobs: z.boolean(),
   autoStartOnLaunch: z.boolean(),
+  aiFormAgentEnabled: z.boolean(),
+  yearsOfExperience: z.string(),
+  expectedSalarySar: z.string(),
+  noticePeriod: z.string(),
+  nationality: z.string(),
+  englishLevel: z.string(),
+  phone: z.string(),
+  email: z.string(),
+  willingToRelocate: z.boolean(),
 });
 
 export type AppSettings = z.infer<typeof settingsSchema>;
@@ -24,7 +34,17 @@ export const DEFAULT_SETTINGS: AppSettings = {
   excludedKeywordsText: 'تمهير، تدريب تعاوني، Intern، Senior، Director، مبيعات',
   dailyLimit: 12,
   dryRunMode: true,
+  includeExternalJobs: false,
   autoStartOnLaunch: false,
+  aiFormAgentEnabled: true,
+  yearsOfExperience: '2',
+  expectedSalarySar: '7000',
+  noticePeriod: 'فوري / متاح مباشرة',
+  nationality: 'سعودي',
+  englishLevel: 'جيد جداً',
+  phone: '',
+  email: '',
+  willingToRelocate: true,
 };
 
 export function parseExcludedKeywords(raw: string): string[] {
@@ -35,7 +55,7 @@ export function parseExcludedKeywords(raw: string): string[] {
 }
 
 /**
- * Loads settings from AsyncStorage (strictly non-sensitive preferences only — never passwords).
+ * Loads settings from AsyncStorage (strictly non-sensitive career preferences — never passwords).
  */
 export async function loadSettings(): Promise<AppSettings> {
   try {
