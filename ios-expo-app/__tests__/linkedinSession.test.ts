@@ -9,6 +9,7 @@ import {
   resolveKnownProfileField,
 } from '@/lib/formAgentClient';
 import {
+  buildAutoFillExternalCareerScript,
   buildClickCardIndexScript,
   buildExtractJobsScript,
   buildFillCurrentPageFormScript,
@@ -475,10 +476,11 @@ describe('apply script, AI Form Agent & settings helpers', () => {
     }
   });
 
-  it('defaults settings to dryRunMode=true, aiFormAgentEnabled=true, manualTapToAvoidCaptcha=true, and dailyLimit=12', () => {
+  it('defaults settings to dryRunMode=true, aiFormAgentEnabled=true, manualTapToAvoidCaptcha=false, includeExternalJobs=true, and dailyLimit=12', () => {
     expect(DEFAULT_SETTINGS.dryRunMode).toBe(true);
     expect(DEFAULT_SETTINGS.aiFormAgentEnabled).toBe(true);
-    expect(DEFAULT_SETTINGS.manualTapToAvoidCaptcha).toBe(true);
+    expect(DEFAULT_SETTINGS.manualTapToAvoidCaptcha).toBe(false);
+    expect(DEFAULT_SETTINGS.includeExternalJobs).toBe(true);
     expect(DEFAULT_SETTINGS.firstName).toBe('Mohammed');
     expect(DEFAULT_SETTINGS.lastName).toBe('Albahlal');
     expect(DEFAULT_SETTINGS.aiAgentUrl).toBe('');
@@ -564,5 +566,40 @@ describe('captcha detection, human-like tap, and field scanning', () => {
     expect(js).toContain('aria-labelledby');
     expect(js).toContain('placeholder');
     expect(js).toContain('previousElementSibling');
+  });
+
+  it('humanTap bridges native TouchSynth taps via NATIVE_TAP_REQUEST before JS fallback', () => {
+    const js = buildProcessCurrentJobScript({
+      runId: 'run_native_tap',
+      dryRun: false,
+      aiFormAgentEnabled: true,
+      manualTapToAvoidCaptcha: false,
+      includeExternalJobs: true,
+      excludedKeywords: [],
+    });
+    expect(js).toContain('function requestNativeTap');
+    expect(js).toContain("type: 'NATIVE_TAP_REQUEST'");
+    expect(js).toContain('__SAI_RESOLVE_NATIVE_TAP__');
+    expect(js).toContain('var ALLOW_EXTERNAL = true');
+    expect(js).toContain('function findExternalApply()');
+    expect(js).toContain('autoExternal: true');
+  });
+
+  it('generates valid external company career portal auto-fill script with login & file upload guards', () => {
+    const extJs = buildAutoFillExternalCareerScript({
+      runId: 'ext_test_1',
+      dryRun: false,
+      aiFormAgentEnabled: true,
+      knownTitle: 'HR Executive',
+      knownCompany: 'IHG Hotels & Resorts',
+      resolvedJobId: '4123456789',
+    });
+    expect(() => new Function(extJs)).not.toThrow();
+    expect(extJs).toContain('function hasLoginWall()');
+    expect(extJs).toContain('function hasRequiredEmptyFileUpload');
+    expect(extJs).toContain('function hasSuccessConfirmation()');
+    expect(extJs).toContain("type: 'NATIVE_TAP_REQUEST'");
+    expect(extJs).toContain("type: 'CAPTCHA_DETECTED'");
+    expect(extJs).toContain('apply manually');
   });
 });

@@ -48,23 +48,31 @@ export type ScriptBridgeMessage =
       fields: FormQuestionField[];
     }
   | {
+      type: 'NATIVE_TAP_REQUEST';
+      requestId: string;
+      x: number;
+      y: number;
+      runId?: string;
+    }
+  | {
       type: 'PAGE_FORM_FILLED';
       filledCount: number;
       skippedCount: number;
       summary: string;
     }
   | { type: 'JOBS_EXTRACTED'; jobs: DiscoveredJob[]; debugNote?: string }
-  | { type: 'JOB_APPLIED'; reason: string; resolvedJobId?: string }
-  | { type: 'JOB_DRY_RUN_OK'; reason: string; resolvedJobId?: string }
-  | { type: 'JOB_MANUAL_REQUIRED'; reason: string; resolvedJobId?: string }
+  | { type: 'JOB_APPLIED'; reason: string; resolvedJobId?: string; externalUrl?: string }
+  | { type: 'JOB_DRY_RUN_OK'; reason: string; resolvedJobId?: string; externalUrl?: string }
+  | { type: 'JOB_MANUAL_REQUIRED'; reason: string; resolvedJobId?: string; externalUrl?: string }
   | {
       type: 'JOB_EXTERNAL_APPLY';
       reason: string;
       externalUrl?: string;
+      autoExternal?: boolean;
       resolvedJobId?: string;
     }
   | { type: 'JOB_SKIPPED'; reason: string; resolvedJobId?: string }
-  | { type: 'JOB_FAILED'; reason: string; resolvedJobId?: string }
+  | { type: 'JOB_FAILED'; reason: string; resolvedJobId?: string; externalUrl?: string }
   | { type: 'SECURITY_STOP'; reason: string }
   | { type: 'CAPTCHA_DETECTED'; url?: string; timestamp?: number };
 
@@ -271,9 +279,44 @@ const SHARED_FORM_DOM_HELPERS = `
     await sleep(500 + Math.random() * 800);
   }
 
+  function requestNativeTap(cx, cy) {
+    return new Promise(function(resolve) {
+      if (!window.ReactNativeWebView || typeof window.ReactNativeWebView.postMessage !== 'function') {
+        resolve(false);
+        return;
+      }
+      var reqId = 'tap_' + Date.now() + '_' + Math.floor(Math.random() * 10000);
+      window.__SAI_PENDING_TAPS__ = window.__SAI_PENDING_TAPS__ || {};
+      var timer = setTimeout(function() {
+        delete window.__SAI_PENDING_TAPS__[reqId];
+        resolve(false);
+      }, 2500);
+
+      window.__SAI_PENDING_TAPS__[reqId] = function(ok) {
+        clearTimeout(timer);
+        delete window.__SAI_PENDING_TAPS__[reqId];
+        resolve(Boolean(ok));
+      };
+
+      window.__SAI_RESOLVE_NATIVE_TAP__ = function(id, ok) {
+        var fn = window.__SAI_PENDING_TAPS__ && window.__SAI_PENDING_TAPS__[id];
+        if (fn) fn(ok);
+      };
+
+      post({
+        type: 'NATIVE_TAP_REQUEST',
+        requestId: reqId,
+        x: Math.round(cx * 10) / 10,
+        y: Math.round(cy * 10) / 10
+      });
+    });
+  }
+
   /**
-   * Realistic single-finger iOS Safari tap simulation with full event cascade:
-   * Hover -> Focus -> TouchEvents -> PointerEvents -> MouseEvents -> Click.
+   * Realistic single-finger iOS Safari tap:
+   * 1) Scrolls element into center of viewport and uses native iOS TouchSynth (isTrusted=true UITouch).
+   * 2) Falls back to full Hover -> Focus -> TouchEvents -> PointerEvents -> MouseEvents -> Click cascade
+   *    if native TouchSynth is unavailable or element is offscreen.
    */
   async function humanTap(el) {
     if (!el) return false;
@@ -291,11 +334,23 @@ const SHARED_FORM_DOM_HELPERS = `
     await sleep(450 + Math.random() * 650);
 
     rect = el.getBoundingClientRect();
-    var jitterX = (Math.random() - 0.5) * rect.width * 0.35;
-    var jitterY = (Math.random() - 0.5) * rect.height * 0.35;
-    var cx = rect.left + rect.width / 2 + jitterX;
-    var cy = rect.top + rect.height / 2 + jitterY;
+    if (rect.width === 0 || rect.height === 0) return false;
+    var jitterX = (Math.random() - 0.5) * Math.min(rect.width * 0.28, 16);
+    var jitterY = (Math.random() - 0.5) * Math.min(rect.height * 0.28, 10);
+    var cx = Math.max(rect.left + 4, Math.min(rect.right - 4, rect.left + rect.width / 2 + jitterX));
+    var cy = Math.max(rect.top + 4, Math.min(rect.bottom - 4, rect.top + rect.height / 2 + jitterY));
 
+    var vw = window.innerWidth || 430;
+    var vh = window.innerHeight || 932;
+    if (cx >= 4 && cy >= 4 && cx <= vw - 4 && cy <= vh - 4) {
+      var nativeOk = await requestNativeTap(cx, cy);
+      if (nativeOk) {
+        dbg('tap.native', { x: Math.round(cx), y: Math.round(cy) });
+        return true;
+      }
+    }
+
+    // Fallback JS event cascade when native TouchSynth is unavailable
     // 1. Hover
     try { el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, cancelable: true, clientX: cx, clientY: cy })); } catch (e) {}
     try { el.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, cancelable: true, clientX: cx - 8, clientY: cy - 8 })); } catch (e) {}
@@ -1187,6 +1242,7 @@ export function buildProcessCurrentJobScript(options: {
   dryRun: boolean;
   aiFormAgentEnabled: boolean;
   manualTapToAvoidCaptcha?: boolean;
+  includeExternalJobs?: boolean;
   excludedKeywords: string[];
   knownTitle?: string;
   knownCompany?: string;
@@ -1194,7 +1250,8 @@ export function buildProcessCurrentJobScript(options: {
 }): string {
   const dryRunLiteral = JSON.stringify(Boolean(options.dryRun));
   const aiEnabledLiteral = JSON.stringify(Boolean(options.aiFormAgentEnabled));
-  const manualTapLiteral = JSON.stringify(options.manualTapToAvoidCaptcha !== false);
+  const manualTapLiteral = JSON.stringify(Boolean(options.manualTapToAvoidCaptcha));
+  const allowExternalLiteral = JSON.stringify(Boolean(options.includeExternalJobs));
   const excludedLiteral = JSON.stringify(options.excludedKeywords);
   const knownTitleLiteral = JSON.stringify(options.knownTitle || '');
   const knownCompanyLiteral = JSON.stringify(options.knownCompany || '');
@@ -1203,6 +1260,7 @@ export function buildProcessCurrentJobScript(options: {
   var DRY_RUN = ${dryRunLiteral};
   var AI_ENABLED = ${aiEnabledLiteral};
   var MANUAL_TAP = ${manualTapLiteral};
+  var ALLOW_EXTERNAL = ${allowExternalLiteral};
   var EXCLUDED = ${excludedLiteral};
   var KNOWN_TITLE = ${knownTitleLiteral};
   var KNOWN_COMPANY = ${knownCompanyLiteral};
@@ -1295,6 +1353,28 @@ export function buildProcessCurrentJobScript(options: {
     });
     if (links.length) return links[0];
     return findActionElement(document, easyRe, true);
+  }
+
+  function findExternalApply() {
+    var extLinks = deepAll('a[href*="offsite" i], a[href*="externalApply" i], a[href*="openOffsiteApply" i], a[href*="/redir/redirect" i]').filter(function(a) {
+      if (!isVisible(a)) return false;
+      if (a.closest('[componentkey^="job-card-component-ref-"], [data-job-id], [data-occludable-job-id], nav, footer')) return false;
+      var txt = cleanLabel((a.getAttribute('aria-label') || '') + ' ' + (a.innerText || a.textContent || ''));
+      if (/apply|تقدم|التقدم|التقديم|موقع الشركة|company/i.test(txt) || /offsite|externalApply|openOffsiteApply/i.test(a.href || '')) {
+        return true;
+      }
+      return false;
+    });
+    if (extLinks.length) return extLinks[0];
+    return findActionElement(
+      document,
+      /^(apply|apply now|تقدم|تقدم الآن|التقدم|التقديم|التقدم الآن|التقديم الآن)$/i,
+      true
+    ) || findActionElement(
+      document,
+      /apply on company|apply externally|external apply|التقدم على موقع|تقدم عبر موقع|التقديم على موقع/i,
+      true
+    );
   }
 
   async function dismissModalSafely() {
@@ -1440,15 +1520,7 @@ export function buildProcessCurrentJobScript(options: {
         break;
       }
 
-      externalApplyBtn = findActionElement(
-        document,
-        /^(apply|apply now|تقدم|تقدم الآن|التقدم|التقديم)$/i,
-        true
-      ) || findActionElement(
-        document,
-        /apply on company|التقدم على موقع|تقدم عبر موقع/i,
-        true
-      );
+      externalApplyBtn = findExternalApply();
       if (externalApplyBtn && w >= 5) break;
 
       await sleep(550);
@@ -1498,11 +1570,69 @@ export function buildProcessCurrentJobScript(options: {
 
     if (!easyApplyBtn && !alreadyOpen) {
       if (externalApplyBtn) {
-        var extHref = externalApplyBtn.getAttribute('href') || '';
+        var extAnchor = externalApplyBtn.tagName === 'A'
+          ? externalApplyBtn
+          : ((externalApplyBtn.querySelector && externalApplyBtn.querySelector('a[href]')) ||
+            (externalApplyBtn.closest && externalApplyBtn.closest('a[href]')));
+        var extHref = (extAnchor && (extAnchor.href || extAnchor.getAttribute('href'))) ||
+          externalApplyBtn.getAttribute('href') || '';
+        if (extHref && !/^https?:\\/\\//i.test(extHref)) {
+          try { extHref = new URL(extHref, location.href).href; } catch (e) { extHref = ''; }
+        }
+
+        if (!ALLOW_EXTERNAL) {
+          post({
+            type: 'JOB_EXTERNAL_APPLY',
+            reason: 'تقديم خارجي عبر موقع الشركة — فعّل «التقديم التلقائي على الوظائف الخارجية» من الإعدادات أو افتحها يدوياً',
+            externalUrl: extHref && /^https?:\\/\\//i.test(extHref) ? extHref : undefined,
+            autoExternal: false,
+            resolvedJobId: resolvedJobId
+          });
+          return;
+        }
+
+        // Automatically tap the external Apply button with native TouchSynth (isTrusted=true) and keep navigation inside this WebView
+        try {
+          if (externalApplyBtn.removeAttribute) externalApplyBtn.removeAttribute('target');
+          if (extAnchor && extAnchor.removeAttribute) extAnchor.removeAttribute('target');
+          window.open = function(url) {
+            if (url && /^https?:\\/\\//i.test(String(url))) {
+              window.location.assign(String(url));
+            }
+            return window;
+          };
+        } catch (e) {}
+
+        post({ type: 'SCRIPT_PROGRESS', message: 'جاري ضغط زر «التقدم» الخارجي والانتقال لموقع الشركة...' });
+        dbg('external.click', { href: extHref.slice(0, 180), resolvedJobId: resolvedJobId });
+        await humanPause(450, 900);
+        await humanTap(externalApplyBtn);
+
+        // Wait briefly in case LinkedIn opens a "Continue to company site" interstitial modal before redirecting
+        for (var extWait = 0; extWait < 6; extWait++) {
+          await sleep(600);
+          var modal = deepAll('dialog[open], [role="dialog"], [aria-modal="true"]').filter(isVisible)[0];
+          if (modal) {
+            var continueBtn = findActionElement(
+              modal,
+              /^(continue|proceed|apply|go to|متابعة|الانتقال|تقديم|استمرار)$/i,
+              true
+            ) || findActionElement(modal, /continue to|apply on|المتابعة إلى|الانتقال إلى/i, true);
+            if (continueBtn) {
+              try { continueBtn.removeAttribute('target'); } catch (e) {}
+              var contHref = continueBtn.href || continueBtn.getAttribute('href') || '';
+              if (contHref && /^https?:\\/\\//i.test(contHref)) extHref = contHref;
+              dbg('external.interstitial_click', { href: extHref.slice(0, 180) });
+              await humanTap(continueBtn);
+            }
+          }
+        }
+
         post({
           type: 'JOB_EXTERNAL_APPLY',
-          reason: 'تقديم خارجي عبر موقع الشركة — اضغط «افتح الوظيفة» ثم «عبّئ النموذج (AI)» لإكماله',
+          reason: 'تم ضغط زر التقديم الخارجي — جاري فتح موقع الشركة وتعبئة النموذج...',
           externalUrl: extHref && /^https?:\\/\\//i.test(extHref) ? extHref : undefined,
+          autoExternal: true,
           resolvedJobId: resolvedJobId
         });
         return;
@@ -1909,13 +2039,421 @@ export function buildFillCurrentPageFormScript(): string {
 true;`;
 }
 
+/**
+ * Automated AI Form Agent script for EXTERNAL (non-Easy-Apply) company career portals
+ * (Greenhouse, Lever, Personio, Workday, SmartRecruiters, BambooHR, Taleo, custom ATS).
+ * - Dismisses cookie banners if blocking
+ * - Clicks initial "Apply / Apply Now / التقدم للوظيفة" CTA on external job landing pages via native TouchSynth
+ * - Detects login/account walls or mandatory file-upload resume fields cleanly
+ * - Walks multi-step forms with AI Form Agent + native TouchSynth taps and submits (unless dryRun)
+ */
+export function buildAutoFillExternalCareerScript(options: {
+  runId: string;
+  dryRun: boolean;
+  aiFormAgentEnabled: boolean;
+  knownTitle?: string;
+  knownCompany?: string;
+  resolvedJobId?: string;
+}): string {
+  const dryRunLiteral = JSON.stringify(Boolean(options.dryRun));
+  const aiEnabledLiteral = JSON.stringify(Boolean(options.aiFormAgentEnabled));
+  const knownTitleLiteral = JSON.stringify(options.knownTitle || '');
+  const knownCompanyLiteral = JSON.stringify(options.knownCompany || '');
+  const resolvedJobIdLiteral = JSON.stringify(options.resolvedJobId || '');
+  const runIdLiteral = JSON.stringify(options.runId);
+
+  return `(async function() {
+  var DRY_RUN = ${dryRunLiteral};
+  var AI_ENABLED = ${aiEnabledLiteral};
+  var KNOWN_TITLE = ${knownTitleLiteral};
+  var KNOWN_COMPANY = ${knownCompanyLiteral};
+  var RESOLVED_JOB_ID = ${resolvedJobIdLiteral} || undefined;
+  var RUN_ID = ${runIdLiteral};
+
+  if (window.__SAI_RUN__ === RUN_ID) return;
+  window.__SAI_RUN__ = RUN_ID;
+  window.__SAI_ABORT__ = false;
+
+  ${SHARED_FORM_DOM_HELPERS}
+
+  var rawPost = post;
+  post = function(payload) { payload.runId = RUN_ID; rawPost(payload); };
+  var heartbeat = setInterval(function() { post({ type: 'SCRIPT_HEARTBEAT' }); }, 3000);
+  dbg('external.start', { host: location.hostname, path: location.pathname.slice(0, 80) });
+
+  function findExtButton(root, pattern, includeLinks) {
+    var scope = root || document;
+    var selector = includeLinks
+      ? 'button, a, [role="button"], input[type="submit"], input[type="button"]'
+      : 'button, [role="button"], input[type="submit"], input[type="button"]';
+    var items = deepAll(selector, scope);
+    for (var i = 0; i < items.length; i++) {
+      var el = items[i];
+      if (!isVisible(el) || el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+      if (el.closest('nav, header, footer') && scope === document) continue;
+      var label = cleanLabel(el.getAttribute('aria-label') || '');
+      var text = cleanLabel(el.innerText || el.textContent || el.value || '');
+      if (/sign in|log in|login|register|create account|تسجيل الدخول|إنشاء حساب|بحث|search|back|cancel|رجوع|إلغاء/i.test(text)) continue;
+      if ((label.length <= 100 && pattern.test(label)) || (text.length <= 50 && pattern.test(text))) {
+        return el;
+      }
+    }
+    return null;
+  }
+
+  function hasLoginWall() {
+    var pwInputs = deepAll('input[type="password"]', document).filter(isVisible);
+    if (pwInputs.length === 0) return false;
+    var allInputs = deepAll('input:not([type="hidden"]):not([type="password"]):not([type="checkbox"]):not([type="submit"]):not([type="button"]), textarea, select', document).filter(isVisible);
+    // If password is visible and there are very few other inputs, this is a login/signup wall
+    return allInputs.length <= 4;
+  }
+
+  function hasRequiredEmptyFileUpload(scope) {
+    var files = deepAll('input[type="file"]', scope || document);
+    for (var i = 0; i < files.length; i++) {
+      var f = files[i];
+      if (f.files && f.files.length > 0) continue;
+      var lbl = labelForControl(scope || document, f);
+      var req = isControlRequired(f, lbl) || /resume|cv|سيرة ذاتية|السيرة الذاتية/i.test(lbl);
+      var visibleContainer = isVisible(f) || isVisible(f.closest('label, .field, .form-group, [class*="upload" i], [class*="resume" i]') || f.parentElement);
+      if (req && visibleContainer) return true;
+    }
+    return false;
+  }
+
+  function hasSuccessConfirmation() {
+    var txt = cleanLabel(deepText(document.body)).slice(0, 3500);
+    if (/thank you for applying|thanks for applying|application (has been )?(received|submitted|sent)|we have received your application|successfully submitted|your application is complete|تم استلام طلبك|تم إرسال طلبك|شكراً لتقديمك|تم التقديم بنجاح/i.test(txt)) {
+      return true;
+    }
+    return false;
+  }
+
+  function dismissCookieBanner() {
+    var cookieBtn = findExtButton(
+      document,
+      /^(accept all|accept cookies|accept|agree|i accept|allow all|قبول الكل|موافق|أوافق)$/i,
+      false
+    );
+    if (cookieBtn) {
+      try { cookieBtn.click(); } catch (e) {}
+    }
+  }
+
+  try {
+    post({ type: 'SCRIPT_PROGRESS', message: 'جاري فحص صفحة التقديم على موقع الشركة...' });
+    await sleep(1400);
+
+    if (detectCaptcha()) {
+      window.ReactNativeWebView.postMessage(JSON.stringify({
+        type: 'CAPTCHA_DETECTED',
+        url: location.href,
+        timestamp: Date.now()
+      }));
+      return;
+    }
+
+    dismissCookieBanner();
+    await sleep(400);
+
+    if (hasSuccessConfirmation()) {
+      post({
+        type: 'JOB_APPLIED',
+        reason: 'تم تأكيد إرسال الطلب على موقع الشركة',
+        externalUrl: location.href,
+        resolvedJobId: RESOLVED_JOB_ID
+      });
+      return;
+    }
+
+    // If the external page is a job description page with an "Apply" CTA and no form fields yet, click Apply!
+    var initialFields = scanUnansweredFields(document.body, true);
+    if (initialFields.length === 0 && !hasLoginWall()) {
+      var ctaBtn = findExtButton(
+        document,
+        /^(apply|apply now|apply for this job|apply manually|start application|apply online|تقدم|تقدم الآن|التقدم للوظيفة|التقديم|قدّم الآن|تقديم الآن)$/i,
+        true
+      ) || findExtButton(
+        document,
+        /apply for this|apply now|apply manually|التقدم للوظيفة|تقدم لهذه الوظيفة/i,
+        true
+      );
+      if (ctaBtn) {
+        post({ type: 'SCRIPT_PROGRESS', message: 'جاري ضغط زر «التقديم» داخل موقع الشركة لفتح النموذج...' });
+        try {
+          ctaBtn.removeAttribute('target');
+          window.open = function(url) {
+            if (url && /^https?:\\/\\//i.test(String(url))) window.location.assign(String(url));
+            return window;
+          };
+        } catch (e) {}
+        dbg('external.cta_click', { text: cleanLabel(ctaBtn.innerText || ctaBtn.getAttribute('aria-label') || '').slice(0, 40) });
+        await humanTap(ctaBtn);
+        await sleep(2200);
+
+        // Handle secondary Workday/ATS modal asking "Apply Manually" vs "Autofill with Resume"
+        var manualChoice = findExtButton(
+          document,
+          /apply manually|continue without|apply without|التقديم يدوياً|متابعة بدون/i,
+          true
+        );
+        if (manualChoice) {
+          dbg('external.manual_choice_click');
+          await humanTap(manualChoice);
+          await sleep(2200);
+        }
+      }
+    }
+
+    if (detectCaptcha()) {
+      window.ReactNativeWebView.postMessage(JSON.stringify({
+        type: 'CAPTCHA_DETECTED',
+        url: location.href,
+        timestamp: Date.now()
+      }));
+      return;
+    }
+
+    if (hasLoginWall()) {
+      post({
+        type: 'JOB_MANUAL_REQUIRED',
+        reason: 'موقع الشركة يطلب تسجيل دخول أو إنشاء حساب — افتح الرابط من السجل لإكماله',
+        externalUrl: location.href,
+        resolvedJobId: RESOLVED_JOB_ID
+      });
+      return;
+    }
+
+    var totalFilled = 0;
+    var lastUnanswerable = null;
+    var pageTitle = normalize(
+      (document.querySelector('h1') && document.querySelector('h1').innerText) ||
+      document.title ||
+      KNOWN_TITLE ||
+      'طلب توظيف خارجي'
+    ).slice(0, 120);
+
+    for (var step = 1; step <= 6; step++) {
+      if (detectCaptcha()) {
+        window.ReactNativeWebView.postMessage(JSON.stringify({
+          type: 'CAPTCHA_DETECTED',
+          url: location.href,
+          timestamp: Date.now()
+        }));
+        return;
+      }
+
+      if (hasSuccessConfirmation()) {
+        post({
+          type: 'JOB_APPLIED',
+          reason: totalFilled > 0
+            ? ('تم التقديم بنجاح على موقع الشركة (عبّأ الوكيل ' + totalFilled + ' حقول)')
+            : 'تم التقديم بنجاح على موقع الشركة',
+          externalUrl: location.href,
+          resolvedJobId: RESOLVED_JOB_ID
+        });
+        return;
+      }
+
+      if (hasLoginWall()) {
+        post({
+          type: 'JOB_MANUAL_REQUIRED',
+          reason: 'موقع الشركة يطلب تسجيل دخول أو إنشاء حساب — افتح الرابط من السجل لإكماله',
+          externalUrl: location.href,
+          resolvedJobId: RESOLVED_JOB_ID
+        });
+        return;
+      }
+
+      var container =
+        deepAll('dialog[open], [role="dialog"], [aria-modal="true"]').filter(isVisible)[0] ||
+        deepAll('form').filter(isVisible)[0] ||
+        document.querySelector('main') ||
+        document.body;
+
+      var fields = scanUnansweredFields(container, true);
+      dbg('external.step', { step: step, fields: fields.length, host: location.hostname });
+
+      if (fields.length > 0 && AI_ENABLED) {
+        post({
+          type: 'SCRIPT_PROGRESS',
+          message: 'الوكيل الذكي يعبّئ ' + fields.length + ' حقول في موقع الشركة (الخطوة ' + step + ')...'
+        });
+        var pageContext = extractPageContext(document.body);
+        var agentResp = await requestAnswersFromNativeAgent(
+          KNOWN_TITLE || pageTitle,
+          KNOWN_COMPANY || location.hostname || '',
+          fields,
+          pageContext
+        );
+        var appliedRes = await applyAnswersToContainer(container, fields, agentResp.answers);
+        totalFilled += appliedRes.filledCount;
+        if (appliedRes.unanswerableReason) {
+          lastUnanswerable = appliedRes.unanswerableReason;
+        }
+        await humanPause(450, 850);
+      }
+
+      var needsResumeFile = hasRequiredEmptyFileUpload(container);
+
+      var nextBtn = findExtButton(
+        container,
+        /^(next|continue|save and continue|save & continue|proceed|review|التالي|متابعة|حفظ ومتابعة|مراجعة)$/i,
+        false
+      );
+      var submitBtn = findExtButton(
+        container,
+        /^(submit|submit application|apply|apply now|send application|complete application|finish|إرسال الطلب|إرسال|تقديم الطلب|تقديم|إتمام الطلب)$/i,
+        false
+      ) || findExtButton(
+        container,
+        /submit application|send application|submit my application|إرسال الطلب|تقديم الطلب/i,
+        false
+      );
+
+      if (submitBtn && !nextBtn) {
+        if (DRY_RUN) {
+          post({
+            type: 'JOB_DRY_RUN_OK',
+            reason: totalFilled > 0
+              ? ('نجحت التجربة (موقع خارجي) — عبّأ الوكيل ' + totalFilled + ' حقول ووصل لزر الإرسال')
+              : 'نجحت التجربة (موقع خارجي) — تم فتح نموذج الشركة والوصول لزر الإرسال',
+            externalUrl: location.href,
+            resolvedJobId: RESOLVED_JOB_ID
+          });
+          return;
+        }
+
+        if (needsResumeFile) {
+          post({
+            type: 'JOB_MANUAL_REQUIRED',
+            reason: totalFilled > 0
+              ? ('عبّأ الوكيل ' + totalFilled + ' حقول في موقع الشركة — بقي رفع ملف السيرة الذاتية (CV) والضغط على إرسال')
+              : 'موقع الشركة يطلب رفع ملف السيرة الذاتية (CV) يدوياً ثم الضغط على إرسال',
+            externalUrl: location.href,
+            resolvedJobId: RESOLVED_JOB_ID
+          });
+          return;
+        }
+
+        if (lastUnanswerable) {
+          post({
+            type: 'JOB_MANUAL_REQUIRED',
+            reason: 'تقديم خارجي يحتاج مراجعتك: ' + lastUnanswerable,
+            externalUrl: location.href,
+            resolvedJobId: RESOLVED_JOB_ID
+          });
+          return;
+        }
+
+        post({ type: 'SCRIPT_PROGRESS', message: 'جاري إرسال الطلب على موقع الشركة...' });
+        dbg('submit.click', { external: true });
+        await humanPause(550, 1000);
+        await humanTap(submitBtn);
+
+        var confirmed = false;
+        for (var cw = 0; cw < 12; cw++) {
+          await sleep(550);
+          if (detectCaptcha()) {
+            window.ReactNativeWebView.postMessage(JSON.stringify({
+              type: 'CAPTCHA_DETECTED',
+              url: location.href,
+              timestamp: Date.now()
+            }));
+            return;
+          }
+          if (hasSuccessConfirmation() || /thank|confirm|success|submitted|complete/i.test(location.pathname || '')) {
+            confirmed = true;
+            break;
+          }
+        }
+
+        if (confirmed) {
+          post({
+            type: 'JOB_APPLIED',
+            reason: totalFilled > 0
+              ? ('تم التقديم بنجاح على موقع الشركة (عبّأ الوكيل ' + totalFilled + ' حقول)')
+              : 'تم التقديم بنجاح على موقع الشركة الخارجي',
+            externalUrl: location.href,
+            resolvedJobId: RESOLVED_JOB_ID
+          });
+          return;
+        }
+
+        post({
+          type: 'JOB_MANUAL_REQUIRED',
+          reason: totalFilled > 0
+            ? ('عبّأ الوكيل ' + totalFilled + ' حقول وضغط إرسال في موقع الشركة — تحقق من اكتمال الطلب يدوياً')
+            : 'لم يظهر تأكيد الإرسال في موقع الشركة — تحقق من الرابط يدوياً',
+          externalUrl: location.href,
+          resolvedJobId: RESOLVED_JOB_ID
+        });
+        return;
+      }
+
+      if (nextBtn) {
+        if (needsResumeFile && step === 1 && totalFilled === 0) {
+          post({
+            type: 'JOB_MANUAL_REQUIRED',
+            reason: 'موقع الشركة يطلب رفع ملف السيرة الذاتية (CV) قبل المتابعة — افتح الرابط من السجل',
+            externalUrl: location.href,
+            resolvedJobId: RESOLVED_JOB_ID
+          });
+          return;
+        }
+        post({ type: 'SCRIPT_PROGRESS', message: 'الانتقال للخطوة التالية في موقع الشركة...' });
+        var beforeFp = normalize((container && container.innerText) || '').slice(0, 260);
+        await humanPause(450, 850);
+        await humanTap(nextBtn);
+        await sleep(1600);
+        var afterFp = normalize((document.body && document.body.innerText) || '').slice(0, 260);
+        if (afterFp === beforeFp && needsResumeFile) {
+          post({
+            type: 'JOB_MANUAL_REQUIRED',
+            reason: 'عبّأ الوكيل ' + totalFilled + ' حقول — بقي رفع السيرة الذاتية (CV) للمتابعة',
+            externalUrl: location.href,
+            resolvedJobId: RESOLVED_JOB_ID
+          });
+          return;
+        }
+        continue;
+      }
+
+      break;
+    }
+
+    post({
+      type: 'JOB_MANUAL_REQUIRED',
+      reason: totalFilled > 0
+        ? ('عبّأ الوكيل ' + totalFilled + ' حقول في موقع الشركة — افتح الرابط لإكمال الخطوة الأخيرة')
+        : 'تم فتح موقع الشركة الخارجي ولم يُرصد نموذج قياسي — افتح الرابط من السجل ثم اضغط «عبّئ النموذج (AI)»',
+      externalUrl: location.href,
+      resolvedJobId: RESOLVED_JOB_ID
+    });
+  } catch (err) {
+    if (err && err.message === 'SAI_ABORTED') return;
+    dbg('external.error', { message: String((err && err.message) || err) });
+    post({
+      type: 'JOB_MANUAL_REQUIRED',
+      reason: 'تقديم خارجي يحتاج إكمال يدوي: ' + (err && err.message ? err.message : 'تغيرت الصفحة'),
+      externalUrl: location.href,
+      resolvedJobId: RESOLVED_JOB_ID
+    });
+  } finally {
+    clearInterval(heartbeat);
+  }
+})();
+true;`;
+}
+
 /** Polled after navigation. Works for both full page loads and SPA pushState route changes. */
 export function buildPageProbeScript(token: string, expect: string): string {
   return `(function() {
   var href = location.href;
   var expect = ${JSON.stringify(expect)};
   var stale = window.__SAI_NAV__ === ${JSON.stringify(token)} && href === window.__SAI_NAV_FROM__;
-  var hasContent = !!document.querySelector('[componentkey], [data-job-id], a[href*="/jobs/view/"], h1, main');
+  var hasContent = !!document.querySelector('[componentkey], [data-job-id], a[href*="/jobs/view/"], h1, main, form, input');
   window.ReactNativeWebView && window.ReactNativeWebView.postMessage(JSON.stringify({
     type: 'PAGE_PROBE',
     token: ${JSON.stringify(token)},

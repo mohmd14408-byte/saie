@@ -471,9 +471,9 @@ export default function SettingsScreen() {
             )}
           />
           <View style={styles.switchTextWrap}>
-            <Text style={styles.switchTitle}>تجنب الكابتشا (تضغط التقديم والإرسال بإصبعك)</Text>
+            <Text style={styles.switchTitle}>ضغط يدوي بإصبعك قبل الإرسال (اختياري)</Text>
             <Text style={styles.switchDesc}>
-              مُوصى به: لنكد إن يكشف الضغط البرمجي على آيفون. هذا الوضع يفتح الوظيفة ويُبرز الزر بالأخضر فتضغطه بإصبعك ضغطة حقيقية دون كابتشا، والوكيل يكمل تعبئة جميع الحقول تلقائياً.
+              مطفأ افتراضياً لأن التطبيق يستخدم الآن لمس iOS الحقيقي (TouchSynth — isTrusted=true) تلقائياً دون تدخل. فعّله فقط إذا أردت الضغط بيدك على التقديم والإرسال.
             </Text>
           </View>
         </View>
@@ -515,9 +515,9 @@ export default function SettingsScreen() {
             )}
           />
           <View style={styles.switchTextWrap}>
-            <Text style={styles.switchTitle}>شمل وظائف التقديم الخارجي (يدوي)</Text>
+            <Text style={styles.switchTitle}>تقديم تلقائي على الوظائف الخارجية (غير التقديم السهل)</Text>
             <Text style={styles.switchDesc}>
-              يقدّم آلياً على وظائف التقدم السهل ويحفظ روابط الوظائف الخارجية في السجل لفتحها وتعبئتها بالوكيل الذكي.
+              يضغط زر «التقدم ↗» بلمس حقيقي ويفتح موقع الشركة تلقائياً ليقرأ الوكيل الذكي النموذج ويعبّئه ويقدّم، ويحفظ الرابط إذا تطلب الموقع تسجيل دخول أو رفع ملف.
             </Text>
           </View>
         </View>

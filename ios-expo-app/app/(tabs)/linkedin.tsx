@@ -17,6 +17,7 @@ import {
   LINKEDIN_URLS,
 } from '@/lib/linkedinSession';
 import { useRunContext } from '@/lib/RunContext';
+import { isTouchSynthAvailable, synthTap } from '@/modules/touch-synth/src';
 
 const INITIAL_WEBVIEW_SOURCE = { uri: LINKEDIN_URLS.login };
 
@@ -110,6 +111,7 @@ export default function LinkedInScreen() {
   const [showLog, setShowLog] = useState(false);
   const [currentUrl, setCurrentUrl] = useState<string>(LINKEDIN_URLS.login);
   const webViewRef = useRef<WebView | null>(null);
+  const webViewWrapRef = useRef<View | null>(null);
 
   const {
     settings,
@@ -150,6 +152,50 @@ export default function LinkedInScreen() {
       inject: (script: string) => {
         webViewRef.current?.injectJavaScript(script);
       },
+      nativeTap: async (viewportX: number, viewportY: number) => {
+        if (!isTouchSynthAvailable()) return false;
+        const wrap = webViewWrapRef.current;
+        if (!wrap || typeof wrap.measureInWindow !== 'function') return false;
+        try {
+          const frame = await new Promise<{
+            x: number;
+            y: number;
+            width: number;
+            height: number;
+          } | null>((resolve) => {
+            const timer = setTimeout(() => resolve(null), 800);
+            wrap.measureInWindow((x, y, width, height) => {
+              clearTimeout(timer);
+              resolve({ x, y, width, height });
+            });
+          });
+          if (!frame || frame.width <= 0 || frame.height <= 0) return false;
+          if (
+            viewportX < 2 ||
+            viewportY < 2 ||
+            viewportX > frame.width - 2 ||
+            viewportY > frame.height - 2
+          ) {
+            return false;
+          }
+          const screenX = Math.round((frame.x + viewportX) * 10) / 10;
+          const screenY = Math.round((frame.y + viewportY) * 10) / 10;
+          const durationMs = 50 + Math.floor(Math.random() * 25);
+          // deliveryOptions = 0 (TSDeliveryAll) is proven on iOS WKWebView to deliver isTrusted=true DOM events
+          const res = await synthTap(screenX, screenY, durationMs, 0);
+          debugLog('touchSynth', 'tap', {
+            vx: Math.round(viewportX),
+            vy: Math.round(viewportY),
+            sx: Math.round(screenX),
+            sy: Math.round(screenY),
+            ok: res.ok,
+          });
+          return res.ok;
+        } catch (err) {
+          debugLog('touchSynth', 'error', String(err));
+          return false;
+        }
+      },
     });
     return () => registerWebViewDriver(null);
   }, [registerWebViewDriver]);
@@ -157,6 +203,10 @@ export default function LinkedInScreen() {
   const handleNavigationChange = (navState: WebViewNavigation) => {
     if (!navState.url) return;
     setCurrentUrl(navState.url);
+    if (!isTrustedLinkedInUrl(navState.url)) {
+      // Navigating to an external company career site does not invalidate the LinkedIn session
+      return;
+    }
     if (navState.loading) {
       setSessionState('loading');
       return;
@@ -270,7 +320,7 @@ export default function LinkedInScreen() {
       {showLog && <DebugLogPanel />}
 
       {/* Persistent Native iOS WKWebView */}
-      <View style={styles.webViewWrapper}>
+      <View ref={webViewWrapRef} collapsable={false} style={styles.webViewWrapper}>
         <WebView
           ref={webViewRef}
           source={INITIAL_WEBVIEW_SOURCE}
@@ -281,9 +331,21 @@ export default function LinkedInScreen() {
           thirdPartyCookiesEnabled={true}
           domStorageEnabled={true}
           incognito={false}
+          setSupportMultipleWindows={false}
           allowsBackForwardNavigationGestures={true}
           startInLoadingState={true}
           onNavigationStateChange={handleNavigationChange}
+          onOpenWindow={(syntheticEvent) => {
+            const targetUrl = syntheticEvent.nativeEvent?.targetUrl;
+            if (targetUrl && /^https:\/\//i.test(targetUrl)) {
+              if (!isRunning || settings.includeExternalJobs || isTrustedLinkedInUrl(targetUrl)) {
+                debugLog('webview.openWindow', targetUrl.slice(0, 160));
+                webViewRef.current?.injectJavaScript(
+                  `window.location.assign(${JSON.stringify(targetUrl)}); true;`
+                );
+              }
+            }
+          }}
           onLoadEnd={(event) => {
             if (event.nativeEvent?.url) {
               handleWebViewLoadEnd(event.nativeEvent.url);
@@ -303,7 +365,11 @@ export default function LinkedInScreen() {
           onShouldStartLoadWithRequest={(request) => {
             if (!request.isTopFrame) return true;
             if (isRunning) {
-              return isTrustedLinkedInUrl(request.url);
+              if (isTrustedLinkedInUrl(request.url)) return true;
+              if (settings.includeExternalJobs && /^https:\/\//i.test(request.url)) {
+                return true;
+              }
+              return false;
             }
             // Outside automated batch, allow HTTPS external career forms so 1-tap AI Form Fill works there too
             return /^https:\/\//i.test(request.url);

@@ -76,13 +76,6 @@ export default function TabsLayout() {
           ),
         }}
       />
-      <Tabs.Screen
-        name="test-touch"
-        options={{
-          title: 'Test',
-          tabBarIcon: ({ color }) => <NavSvgIcon name="test" color={color} />,
-        }}
-      />
     </Tabs>
   );
 }

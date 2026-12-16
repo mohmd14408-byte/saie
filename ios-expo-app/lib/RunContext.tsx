@@ -23,6 +23,7 @@ import type { ApplicationRow } from '@/db/schema';
 import { debugLog } from '@/lib/debugLog';
 import { answerFormQuestionsWithAgent } from '@/lib/formAgentClient';
 import {
+  buildAutoFillExternalCareerScript,
   buildClickCardIndexScript,
   buildExtractJobsScript,
   buildFillCurrentPageFormScript,
@@ -33,7 +34,10 @@ import {
   type DiscoveredJob,
   type ScriptBridgeMessage,
 } from '@/lib/linkedinApplyScript';
-import { type LinkedInSessionState } from '@/lib/linkedinSession';
+import {
+  isTrustedLinkedInUrl,
+  type LinkedInSessionState,
+} from '@/lib/linkedinSession';
 import {
   ensureNotificationPermissions,
   sendLocalNotification,
@@ -69,6 +73,7 @@ export type BatchRunPhase =
 export interface WebViewDriver {
   navigate: (url: string) => void;
   inject: (script: string) => void;
+  nativeTap?: (viewportX: number, viewportY: number) => Promise<boolean>;
 }
 
 interface RunContextValue {
@@ -143,6 +148,8 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
   const activeRunIdRef = useRef<string | null>(null);
   const lastHeartbeatRef = useRef<number>(0);
   const submitClickedRef = useRef<boolean>(false);
+  const externalApplyClickedRef = useRef<{ url?: string; resolvedJobId?: string } | null>(null);
+  const lastLoadedUrlRef = useRef<string>('');
 
   const refreshData = useCallback(async () => {
     try {
@@ -194,11 +201,32 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
 
   const handleWebViewLoadEnd = useCallback((url: string) => {
     if (!url || url === 'about:blank') return;
+    lastLoadedUrlRef.current = url;
     debugLog('webview.loadEnd', url.slice(0, 160));
     const resolver = pendingLoadResolverRef.current;
     if (resolver) {
       pendingLoadResolverRef.current = null;
       resolver(url);
+    }
+    // If we just tapped an external Apply button and WKWebView landed on the company's HTTPS site,
+    // immediately hand off to the external career portal auto-fill stage.
+    const extClick = externalApplyClickedRef.current;
+    if (
+      extClick &&
+      /^https:\/\//i.test(url) &&
+      !isTrustedLinkedInUrl(url) &&
+      pendingMsgResolverRef.current
+    ) {
+      externalApplyClickedRef.current = null;
+      const msgResolver = pendingMsgResolverRef.current;
+      pendingMsgResolverRef.current = null;
+      msgResolver({
+        type: 'JOB_EXTERNAL_APPLY',
+        reason: 'تم الانتقال لموقع الشركة الخارجي — جاري فحص وتعبئة النموذج...',
+        externalUrl: url,
+        autoExternal: true,
+        resolvedJobId: extClick.resolvedJobId,
+      });
     }
   }, []);
 
@@ -260,7 +288,36 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
 
       if (msg.type === 'SCRIPT_DEBUG') {
         if (msg.step === 'submit.click') submitClickedRef.current = true;
+        if (msg.step === 'external.click' && msg.data && typeof msg.data === 'object') {
+          const d = msg.data as { href?: string; resolvedJobId?: string };
+          externalApplyClickedRef.current = {
+            url: d.href || undefined,
+            resolvedJobId: d.resolvedJobId || undefined,
+          };
+        }
         debugLog('page', msg.step, msg.data);
+        return;
+      }
+
+      if (msg.type === 'NATIVE_TAP_REQUEST') {
+        const tapPromise = driverRef.current?.nativeTap
+          ? driverRef.current.nativeTap(msg.x, msg.y)
+          : Promise.resolve(false);
+        tapPromise
+          .then((ok) => {
+            driverRef.current?.inject(
+              `window.__SAI_RESOLVE_NATIVE_TAP__ && window.__SAI_RESOLVE_NATIVE_TAP__(${JSON.stringify(
+                msg.requestId
+              )}, ${ok ? 'true' : 'false'}); true;`
+            );
+          })
+          .catch(() => {
+            driverRef.current?.inject(
+              `window.__SAI_RESOLVE_NATIVE_TAP__ && window.__SAI_RESOLVE_NATIVE_TAP__(${JSON.stringify(
+                msg.requestId
+              )}, false); true;`
+            );
+          });
         return;
       }
 
@@ -379,6 +436,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         }
         activeRunIdRef.current = runId;
         submitClickedRef.current = false;
+        externalApplyClickedRef.current = null;
         lastHeartbeatRef.current = Date.now();
         let resumes = 0;
 
@@ -386,6 +444,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
           clearInterval(watchdog);
           pendingMsgResolverRef.current = null;
           activeRunIdRef.current = null;
+          externalApplyClickedRef.current = null;
           resolve(msg);
         };
 
@@ -395,6 +454,21 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
           const silent = Date.now() - lastHeartbeatRef.current;
           if (abortFlagRef.current) {
             finish({ type: 'JOB_SKIPPED', reason: 'تم إيقاف الدفعة' });
+          } else if (externalApplyClickedRef.current && silent > 5000) {
+            // Clicking external Apply triggered a redirect away from LinkedIn — hand off cleanly
+            const extInfo = externalApplyClickedRef.current;
+            const currentUrl = lastLoadedUrlRef.current;
+            const targetUrl =
+              currentUrl && /^https:\/\//i.test(currentUrl) && !isTrustedLinkedInUrl(currentUrl)
+                ? currentUrl
+                : extInfo.url;
+            finish({
+              type: 'JOB_EXTERNAL_APPLY',
+              reason: 'تم الانتقال لموقع الشركة الخارجي — جاري فحص وتعبئة النموذج...',
+              externalUrl: targetUrl,
+              autoExternal: true,
+              resolvedJobId: extInfo.resolvedJobId,
+            });
           } else if (runId && silent > 10000 && resumes < 2) {
             // Heartbeat lost: a full page load destroyed the script (e.g. Easy Apply opened /apply/)
             if (submitClickedRef.current) {
@@ -506,12 +580,65 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         dryRun: currentSettings.dryRunMode,
         aiFormAgentEnabled: currentSettings.aiFormAgentEnabled,
         manualTapToAvoidCaptcha: currentSettings.manualTapToAvoidCaptcha,
+        includeExternalJobs: currentSettings.includeExternalJobs,
         excludedKeywords,
         knownTitle: job.title,
         knownCompany: job.company,
       });
 
-      return runInjectedScript(script, 45000, runId);
+      const outcome = await runInjectedScript(script, 45000, runId);
+      if (abortFlagRef.current) {
+        return { type: 'JOB_SKIPPED', reason: 'تم إيقاف الدفعة' };
+      }
+
+      // Automatic external company portal flow when user enabled includeExternalJobs
+      if (
+        outcome.type === 'JOB_EXTERNAL_APPLY' &&
+        outcome.autoExternal &&
+        currentSettings.includeExternalJobs
+      ) {
+        const currentUrl = lastLoadedUrlRef.current;
+        const alreadyOnExternal =
+          Boolean(currentUrl) &&
+          /^https:\/\//i.test(currentUrl) &&
+          !isTrustedLinkedInUrl(currentUrl);
+
+        let navUrl = '';
+        if (!alreadyOnExternal && outcome.externalUrl && /^https:\/\//i.test(outcome.externalUrl)) {
+          setStatusMessage('جاري فتح موقع التقديم الخارجي للشركة...');
+          navUrl = await waitForNavigation(outcome.externalUrl, '', 25000);
+        } else {
+          setStatusMessage('جاري انتظار تحميل نموذج التقديم على موقع الشركة...');
+          await new Promise((r) => setTimeout(r, 1800));
+        }
+
+        if (abortFlagRef.current) {
+          return { type: 'JOB_SKIPPED', reason: 'تم إيقاف الدفعة' };
+        }
+
+        const landedUrl = navUrl || lastLoadedUrlRef.current;
+        if (!landedUrl || isTrustedLinkedInUrl(landedUrl)) {
+          return {
+            type: 'JOB_MANUAL_REQUIRED',
+            reason: 'لم يفتح موقع الشركة الخارجي تلقائياً — افتح الوظيفة من السجل ثم اضغط «عبّئ النموذج (AI)»',
+            externalUrl: outcome.externalUrl,
+            resolvedJobId: outcome.resolvedJobId,
+          };
+        }
+
+        const extRunId = `ext_${Date.now()}`;
+        const extScript = buildAutoFillExternalCareerScript({
+          runId: extRunId,
+          dryRun: currentSettings.dryRunMode,
+          aiFormAgentEnabled: currentSettings.aiFormAgentEnabled,
+          knownTitle: job.title,
+          knownCompany: job.company,
+          resolvedJobId: outcome.resolvedJobId || job.jobExternalId,
+        });
+        return runInjectedScript(extScript, 60000, extRunId);
+      }
+
+      return outcome;
     },
     [runInjectedScript, waitForNavigation]
   );
