@@ -25,6 +25,7 @@ import { answerFormQuestionsWithAgent } from '@/lib/formAgentClient';
 import {
   buildAutoFillExternalCareerScript,
   buildClickCardIndexScript,
+  buildConfirmSubmittedScript,
   buildExtractJobsScript,
   buildFillCurrentPageFormScript,
   buildLinkedInEasyApplySearchUrl,
@@ -74,6 +75,7 @@ export interface WebViewDriver {
   navigate: (url: string) => void;
   inject: (script: string) => void;
   nativeTap?: (viewportX: number, viewportY: number) => Promise<boolean>;
+  returnToLinkedIn?: () => void;
 }
 
 interface RunContextValue {
@@ -148,6 +150,8 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
   const activeRunIdRef = useRef<string | null>(null);
   const lastHeartbeatRef = useRef<number>(0);
   const submitClickedRef = useRef<boolean>(false);
+  const agentPendingRef = useRef<boolean>(false);
+  const pausedForCaptchaRef = useRef<boolean>(false);
   const externalApplyClickedRef = useRef<{ url?: string; resolvedJobId?: string } | null>(null);
   const lastLoadedUrlRef = useRef<string>('');
 
@@ -255,6 +259,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
 
       if (msg && msg.type === 'CAPTCHA_DETECTED') {
         debugLog('captcha', 'detected — pausing batch', { url: msg.url });
+        pausedForCaptchaRef.current = true;
         setPausedForCaptcha(true);
         stopBatch('كابتشا — الدفعة متوقفة مؤقتًا');
         setStatusMessage('تحقق أمني — افتح لنكد إن وحل الكابتشا ثم اضغط «متابعة»');
@@ -333,6 +338,8 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
       // 2-way AI Form Agent bridge: answer questions and resolve directly inside the live WebView!
       if (msg.type === 'FORM_QUESTIONS_REQUEST') {
         debugLog('bridge', 'FORM_QUESTIONS_REQUEST', { id: msg.requestId, fields: msg.fields.length });
+        agentPendingRef.current = true;
+        lastHeartbeatRef.current = Date.now();
         setStatusMessage(
           `الوكيل الذكي يجيب على ${msg.fields.length} أسئلة من سيرتك الذاتية...`
         );
@@ -344,6 +351,8 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
           settings: settingsRef.current,
         })
           .then((result) => {
+            agentPendingRef.current = false;
+            lastHeartbeatRef.current = Date.now();
             debugLog('agent', 'reply -> inject', {
               source: result.source,
               canAnswer: result.answers.filter((a) => a.canAnswer).length,
@@ -361,6 +370,8 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
             driverRef.current?.inject(payloadJs);
           })
           .catch(() => {
+            agentPendingRef.current = false;
+            lastHeartbeatRef.current = Date.now();
             const payloadJs = `window.__SAI_RESOLVE_FORM_ANSWERS__ && window.__SAI_RESOLVE_FORM_ANSWERS__(${JSON.stringify(
               msg.requestId
             )}, [], ${JSON.stringify('تعذر الاتصال بالوكيل الذكي مؤقتاً')}); true;`;
@@ -427,7 +438,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const runInjectedScript = useCallback(
-    (script: string, idleMs = 45000, runId: string | null = null) => {
+    (script: string, idleMs = 90000, runId: string | null = null) => {
       return new Promise<ScriptBridgeMessage>((resolve) => {
         const driver = driverRef.current;
         if (!driver) {
@@ -436,21 +447,28 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         }
         activeRunIdRef.current = runId;
         submitClickedRef.current = false;
+        agentPendingRef.current = false;
         externalApplyClickedRef.current = null;
         lastHeartbeatRef.current = Date.now();
         let resumes = 0;
+        let submitCheckInjected = false;
 
         const finish = (msg: ScriptBridgeMessage) => {
           clearInterval(watchdog);
           pendingMsgResolverRef.current = null;
           activeRunIdRef.current = null;
+          agentPendingRef.current = false;
           externalApplyClickedRef.current = null;
           resolve(msg);
         };
 
-        // Inactivity watchdog: a long multi-step form is fine as long as the page script is alive
+        // Inactivity watchdog: a long multi-step form is fine as long as the page script or AI agent is alive
         const startedAt = Date.now();
         const watchdog = setInterval(() => {
+          if (agentPendingRef.current) {
+            lastHeartbeatRef.current = Date.now();
+            return;
+          }
           const silent = Date.now() - lastHeartbeatRef.current;
           if (abortFlagRef.current) {
             finish({ type: 'JOB_SKIPPED', reason: 'تم إيقاف الدفعة' });
@@ -469,18 +487,20 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
               autoExternal: true,
               resolvedJobId: extInfo.resolvedJobId,
             });
-          } else if (runId && silent > 10000 && resumes < 2) {
-            // Heartbeat lost: a full page load destroyed the script (e.g. Easy Apply opened /apply/)
-            if (submitClickedRef.current) {
-              finish({ type: 'JOB_MANUAL_REQUIRED', reason: 'انتقلت الصفحة بعد الإرسال — تحقق يدوياً' });
-              return;
-            }
+          } else if (submitClickedRef.current && silent > 6000 && !submitCheckInjected) {
+            // Submitting caused a full-page reload (e.g. "Thanks for applying") — probe new page for confirmation!
+            submitCheckInjected = true;
+            lastHeartbeatRef.current = Date.now();
+            debugLog('run', 'post-submit navigation -> checking confirmation page');
+            driverRef.current?.inject(buildConfirmSubmittedScript());
+          } else if (runId && silent > 25000 && resumes < 2 && !submitClickedRef.current) {
+            // Heartbeat truly lost for 25s: a full page load destroyed the script (e.g. Easy Apply opened /apply/)
             resumes += 1;
             lastHeartbeatRef.current = Date.now();
             debugLog('run', 'script lost, re-inject', { attempt: resumes });
             driverRef.current?.inject(`window.__SAI_RUN__ = null; true;`);
             driverRef.current?.inject(script);
-          } else if (silent > idleMs || Date.now() - startedAt > 240000) {
+          } else if (silent > idleMs || Date.now() - startedAt > 360000) {
             debugLog('run', 'TIMEOUT', { silent });
             driverRef.current?.inject('window.__SAI_ABORT__ = true; true;');
             finish({ type: 'JOB_FAILED', reason: 'انتهى وقت انتظار استجابة الصفحة' });
@@ -586,7 +606,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         knownCompany: job.company,
       });
 
-      const outcome = await runInjectedScript(script, 45000, runId);
+      const outcome = await runInjectedScript(script, 90000, runId);
       if (abortFlagRef.current) {
         return { type: 'JOB_SKIPPED', reason: 'تم إيقاف الدفعة' };
       }
@@ -650,7 +670,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
           knownCompany: job.company,
           resolvedJobId: outcome.resolvedJobId || job.jobExternalId,
         });
-        return runInjectedScript(extScript, 60000, extRunId);
+        return runInjectedScript(extScript, 90000, extRunId);
       }
 
       return outcome;
@@ -677,6 +697,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
       processedInBatchRef.current = 0;
       setBatchTarget(activeSettings.dailyLimit);
     }
+    pausedForCaptchaRef.current = false;
     setPausedForCaptcha(false);
 
     runningRef.current = true;
@@ -955,6 +976,15 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
       setCurrentJobTitle(null);
       setCountdownSeconds(0);
       deactivateKeepAwake(KEEP_AWAKE_TAG);
+      // Automatically return to LinkedIn Jobs if the batch ended while sitting on an external career portal
+      // (skip auto-return if paused for captcha so user can solve it first)
+      if (
+        !pausedForCaptchaRef.current &&
+        lastLoadedUrlRef.current &&
+        !isTrustedLinkedInUrl(lastLoadedUrlRef.current)
+      ) {
+        driverRef.current?.returnToLinkedIn?.();
+      }
       await refreshData();
     }
   }, [

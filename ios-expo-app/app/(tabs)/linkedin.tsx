@@ -110,6 +110,10 @@ export default function LinkedInScreen() {
   const { t } = useTranslation();
   const [showLog, setShowLog] = useState(false);
   const [currentUrl, setCurrentUrl] = useState<string>(LINKEDIN_URLS.login);
+  const [canGoBack, setCanGoBack] = useState(false);
+  const [webViewSource, setWebViewSource] = useState<{ uri: string }>(
+    INITIAL_WEBVIEW_SOURCE
+  );
   const webViewRef = useRef<WebView | null>(null);
   const webViewWrapRef = useRef<View | null>(null);
 
@@ -137,8 +141,15 @@ export default function LinkedInScreen() {
 
   const navigateOrReloadUrl = (targetUrl: string) => {
     setSessionState('loading');
+    const isJobsHome = targetUrl === LINKEDIN_URLS.jobs;
+    const navUrl = isJobsHome
+      ? `${LINKEDIN_URLS.jobs}?sai_r=${Date.now()}`
+      : targetUrl;
+    setCurrentUrl(targetUrl);
+    // Update WebView source URI directly AND inject top-frame assign so even a frozen/CSP external site navigates back immediately
+    setWebViewSource({ uri: navUrl });
     webViewRef.current?.injectJavaScript(
-      `window.location.assign(${JSON.stringify(targetUrl)}); true;`
+      `try { window.top.location.href = ${JSON.stringify(navUrl)}; } catch (e) { window.location.assign(${JSON.stringify(navUrl)}); } true;`
     );
   };
 
@@ -146,7 +157,15 @@ export default function LinkedInScreen() {
     registerWebViewDriver({
       navigate: (url: string) => {
         webViewRef.current?.injectJavaScript(
-          `window.location.assign(${JSON.stringify(url)}); true;`
+          `try { window.top.location.href = ${JSON.stringify(url)}; } catch (e) { window.location.assign(${JSON.stringify(url)}); } true;`
+        );
+      },
+      returnToLinkedIn: () => {
+        const navUrl = `${LINKEDIN_URLS.jobs}?sai_r=${Date.now()}`;
+        setCurrentUrl(LINKEDIN_URLS.jobs);
+        setWebViewSource({ uri: navUrl });
+        webViewRef.current?.injectJavaScript(
+          `try { window.top.location.href = ${JSON.stringify(navUrl)}; } catch (e) { window.location.assign(${JSON.stringify(navUrl)}); } true;`
         );
       },
       inject: (script: string) => {
@@ -203,6 +222,7 @@ export default function LinkedInScreen() {
   const handleNavigationChange = (navState: WebViewNavigation) => {
     if (!navState.url) return;
     setCurrentUrl(navState.url);
+    setCanGoBack(Boolean(navState.canGoBack));
     if (!isTrustedLinkedInUrl(navState.url)) {
       // Navigating to an external company career site does not invalidate the LinkedIn session
       return;
@@ -219,7 +239,7 @@ export default function LinkedInScreen() {
   };
 
   const isExternalCareerSite =
-    /^https:\/\//i.test(currentUrl) && !isTrustedLinkedInUrl(currentUrl);
+    /^https?:\/\//i.test(currentUrl) && !isTrustedLinkedInUrl(currentUrl);
 
   return (
     <View style={styles.screen}>
@@ -228,8 +248,14 @@ export default function LinkedInScreen() {
         {isExternalCareerSite ? (
           <View style={styles.externalSiteBar}>
             <Text style={styles.externalSiteText}>
-              موقع تقديم خارجي — اضغط «عبّئ النموذج (AI)» ليقرأ الوكيل الحقول ويعبّئها
+              موقع تقديم خارجي — يمكنك تعبئته بالوكيل الذكي أو الرجوع فوراً إلى لنكد إن
             </Text>
+            <Pressable
+              onPress={() => navigateOrReloadUrl(LINKEDIN_URLS.jobs)}
+              style={styles.returnLinkedInButton}
+            >
+              <Text style={styles.returnLinkedInButtonText}>العودة إلى لنكد إن ↩</Text>
+            </Pressable>
           </View>
         ) : (
           <SessionStatusBar state={sessionState} />
@@ -290,12 +316,29 @@ export default function LinkedInScreen() {
 
           <Pressable
             onPress={() => navigateOrReloadUrl(LINKEDIN_URLS.jobs)}
-            style={styles.actionButton}
+            style={[
+              styles.actionButton,
+              isExternalCareerSite && styles.returnActionHighlight,
+            ]}
           >
-            <Text style={styles.actionButtonText}>
-              {t('linkedin.jobsHome')}
+            <Text
+              style={[
+                styles.actionButtonText,
+                isExternalCareerSite && styles.returnActionHighlightText,
+              ]}
+            >
+              {isExternalCareerSite ? 'رجوع لنكد إن' : t('linkedin.jobsHome')}
             </Text>
           </Pressable>
+
+          {canGoBack && (
+            <Pressable
+              onPress={() => webViewRef.current?.goBack()}
+              style={styles.actionButton}
+            >
+              <Text style={styles.actionButtonText}>رجوع ◀</Text>
+            </Pressable>
+          )}
 
           <Pressable
             onPress={() => webViewRef.current?.reload()}
@@ -323,7 +366,7 @@ export default function LinkedInScreen() {
       <View ref={webViewWrapRef} collapsable={false} style={styles.webViewWrapper}>
         <WebView
           ref={webViewRef}
-          source={INITIAL_WEBVIEW_SOURCE}
+          source={webViewSource}
           userAgent={IOS_MOBILE_SAFARI_UA}
           injectedJavaScriptBeforeContentLoaded={STEALTH_PRELOAD_SCRIPT}
           injectedJavaScriptForMainFrameOnly={false}
@@ -400,18 +443,42 @@ const styles = StyleSheet.create({
     borderBottomColor: '#e2e8f0',
   },
   externalSiteBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
     backgroundColor: '#eff6ff',
     borderWidth: 1,
     borderColor: '#bfdbfe',
     borderRadius: 10,
-    paddingHorizontal: 12,
+    paddingHorizontal: 10,
     paddingVertical: 8,
   },
   externalSiteText: {
+    flex: 1,
     fontSize: 12,
     fontWeight: '700',
     color: '#1d4ed8',
     textAlign: 'right',
+  },
+  returnLinkedInButton: {
+    backgroundColor: '#1d4ed8',
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+  },
+  returnLinkedInButtonText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#ffffff',
+  },
+  returnActionHighlight: {
+    backgroundColor: '#1d4ed8',
+    borderColor: '#1d4ed8',
+  },
+  returnActionHighlightText: {
+    color: '#ffffff',
+    fontWeight: '700',
   },
   runningBar: {
     flexDirection: 'row',

@@ -11,6 +11,7 @@ import {
 import {
   buildAutoFillExternalCareerScript,
   buildClickCardIndexScript,
+  buildConfirmSubmittedScript,
   buildExtractJobsScript,
   buildFillCurrentPageFormScript,
   buildLinkedInEasyApplySearchUrl,
@@ -588,7 +589,7 @@ describe('captcha detection, human-like tap, and field scanning', () => {
     expect(js).toContain('autoExternal: true');
   });
 
-  it('generates valid external company career portal auto-fill script with login & file upload guards', () => {
+  it('generates valid external company career portal auto-fill script with login, file upload, Submit for apply, and post-submit confirmation guards', () => {
     const extJs = buildAutoFillExternalCareerScript({
       runId: 'ext_test_1',
       dryRun: false,
@@ -597,12 +598,18 @@ describe('captcha detection, human-like tap, and field scanning', () => {
       knownCompany: 'IHG Hotels & Resorts',
       resolvedJobId: '4123456789',
     });
+    const confirmJs = buildConfirmSubmittedScript();
     expect(() => new Function(extJs)).not.toThrow();
+    expect(() => new Function(confirmJs)).not.toThrow();
     expect(extJs).toContain('function hasLoginWall()');
     expect(extJs).toContain('function hasRequiredEmptyFileUpload');
     expect(extJs).toContain('function hasSuccessConfirmation()');
+    expect(extJs).toContain('function pickBestFormContainer()');
+    expect(extJs).toContain('submit for apply');
     expect(extJs).toContain("type: 'NATIVE_TAP_REQUEST'");
     expect(extJs).toContain("type: 'CAPTCHA_DETECTED'");
     expect(extJs).toContain('apply manually');
+    expect(confirmJs).toContain('thanks for applying');
+    expect(confirmJs).toContain('JOB_APPLIED');
   });
 });

@@ -1403,7 +1403,9 @@ export function buildProcessCurrentJobScript(options: {
 
   function findActionElement(root, pattern, includeLinks) {
     var scope = root || document;
-    var selector = includeLinks ? 'button, a, [role="button"]' : 'button, [role="button"]';
+    var selector = includeLinks
+      ? 'button, a, [role="button"], input[type="submit"], input[type="button"]'
+      : 'button, [role="button"], input[type="submit"], input[type="button"]';
     var items = deepAll(selector, scope);
     for (var i = 0; i < items.length; i++) {
       var el = items[i];
@@ -1412,8 +1414,8 @@ export function buildProcessCurrentJobScript(options: {
       if (el.closest('[componentkey^="job-card-component-ref-"], [data-job-id], [data-occludable-job-id]') && scope === document) continue;
       if (scope === document && (isFilterChip(el) || el.closest('[role="radiogroup"], [role="toolbar"]') || el.getAttribute('role') === 'radio')) continue;
       var label = cleanLabel(el.getAttribute('aria-label') || '');
-      var text = cleanLabel(el.innerText || el.textContent || '');
-      if ((label.length <= 120 && pattern.test(label)) || (text.length <= 45 && pattern.test(text))) {
+      var text = cleanLabel(el.innerText || el.textContent || el.value || '');
+      if ((label.length <= 120 && pattern.test(label)) || (text.length <= 55 && pattern.test(text))) {
         return el;
       }
     }
@@ -1798,8 +1800,11 @@ export function buildProcessCurrentJobScript(options: {
     }
 
     var aiAnswersUsedCount = 0;
+    var easySubmitPattern = /submit application|submit for apply|submit my application|submit & apply|submit and apply|send application|إرسال الطلب|إرسال طلب|تقديم الطلب|تقديم طلب|إرسال التقديم|تأكيد وإرسال|^إرسال$|^submit$/i;
+    var easyNextPattern = /review your application|review|مراجعة الطلب|مراجعة|continue to next step|continue|next|التالي|متابعة/i;
+    var easyConfirmPattern = /تم إرسال طلبك|تم إرسال الطلب|تم إرسال|تم التقدم|تم التقديم|application (was )?sent|application submitted|your application was sent|thanks for applying/i;
 
-    for (var step = 1; step <= 8; step++) {
+    for (var step = 1; step <= 12; step++) {
       var stepSec = detectSecurityIssue();
       if (stepSec) {
         await dismissModalSafely();
@@ -1810,7 +1815,7 @@ export function buildProcessCurrentJobScript(options: {
       container = getActiveApplyContainer();
       if (!container) {
         var afterCloseText = cleanLabel(deepText(document.body));
-        if (/تم إرسال طلبك|تم التقدم|application sent|application submitted/i.test(afterCloseText)) {
+        if (easyConfirmPattern.test(afterCloseText) || findAppliedMarker()) {
           post({
             type: 'JOB_APPLIED',
             reason: aiAnswersUsedCount > 0
@@ -1869,12 +1874,9 @@ export function buildProcessCurrentJobScript(options: {
         }
       }
 
-      // 2. Check for Submit button (Arabic + English)
-      var submitBtn = findActionElement(
-        container,
-        /submit application|إرسال الطلب|إرسال طلب|تقديم الطلب|إرسال التقديم|^إرسال$|^submit$/i,
-        false
-      );
+      // 2. Check for Submit button (Arabic + English) inside modal or document footer
+      var submitBtn = findActionElement(container, easySubmitPattern, false) ||
+        findActionElement(document, /submit application|submit for apply|إرسال الطلب|تقديم الطلب/i, false);
       if (submitBtn) {
         if (DRY_RUN) {
           await dismissModalSafely();
@@ -1902,7 +1904,7 @@ export function buildProcessCurrentJobScript(options: {
               return;
             }
             var bodyAfterTap = cleanLabel(deepText(document.body));
-            if (/تم إرسال طلبك|تم إرسال الطلب|application (was )?sent|application submitted/i.test(bodyAfterTap) || findAppliedMarker()) {
+            if (easyConfirmPattern.test(bodyAfterTap) || findAppliedMarker()) {
               confirmed = true;
               break;
             }
@@ -1923,7 +1925,7 @@ export function buildProcessCurrentJobScript(options: {
             return;
           }
 
-          for (var confirmWait = 0; confirmWait < 10; confirmWait++) {
+          for (var confirmWait = 0; confirmWait < 18; confirmWait++) {
             await sleep(500);
             var afterSec = detectSecurityIssue();
             if (afterSec) {
@@ -1931,7 +1933,7 @@ export function buildProcessCurrentJobScript(options: {
               return;
             }
             var bodyNow = cleanLabel(deepText(document.body));
-            if (/تم إرسال طلبك|تم إرسال الطلب|application (was )?sent|application submitted/i.test(bodyNow) || findAppliedMarker()) {
+            if (easyConfirmPattern.test(bodyNow) || findAppliedMarker() || !getActiveApplyContainer()) {
               confirmed = true;
               break;
             }
@@ -1955,11 +1957,7 @@ export function buildProcessCurrentJobScript(options: {
       }
 
       // 3. Advance to Review / Next / Continue step
-      var nextBtn = findActionElement(
-        container,
-        /review your application|review|مراجعة الطلب|مراجعة|continue to next step|continue|next|التالي|متابعة/i,
-        false
-      );
+      var nextBtn = findActionElement(container, easyNextPattern, false);
       if (!nextBtn) {
         await dismissModalSafely();
         post({
@@ -1971,10 +1969,11 @@ export function buildProcessCurrentJobScript(options: {
       }
 
       post({ type: 'SCRIPT_PROGRESS', message: 'الخطوة ' + step + ': جاري الانتقال للتالي / المراجعة...' });
-      var beforeFingerprint = normalize(container.innerText || '').slice(0, 300);
+      // Compare FULL normalized modal text (not just first 300 chars, which is static header on Review step!)
+      var beforeFingerprint = normalize(container.innerText || '');
       await humanPause(450, 900);
       await humanTap(nextBtn);
-      await sleep(800 + Math.random() * 400);
+      await sleep(900 + Math.random() * 450);
       if (detectCaptcha()) {
         window.ReactNativeWebView.postMessage(JSON.stringify({
           type: 'CAPTCHA_DETECTED',
@@ -2003,14 +2002,10 @@ export function buildProcessCurrentJobScript(options: {
             aiAnswersUsedCount += retryApplied.filledCount;
             await humanPause(450, 800);
             if (!retryApplied.unanswerableReason && retryApplied.filledCount > 0) {
-              var retryNext = findActionElement(
-                updatedContainer,
-                /review your application|review|مراجعة الطلب|مراجعة|continue to next step|continue|next|التالي|متابعة/i,
-                false
-              );
+              var retryNext = findActionElement(updatedContainer, easyNextPattern, false);
               if (retryNext) {
                 await humanTap(retryNext);
-                await sleep(800 + Math.random() * 400);
+                await sleep(900 + Math.random() * 450);
                 if (detectCaptcha()) {
                   window.ReactNativeWebView.postMessage(JSON.stringify({
                     type: 'CAPTCHA_DETECTED',
@@ -2027,8 +2022,12 @@ export function buildProcessCurrentJobScript(options: {
 
         var finalContainer = getActiveApplyContainer();
         if (finalContainer) {
+          // If Submit button is now visible on this step (e.g. Review step), proceed immediately to next iteration!
+          if (findActionElement(finalContainer, easySubmitPattern, false)) {
+            continue;
+          }
           var stillAlert = findVisibleValidationAlert(finalContainer);
-          var afterFingerprint = normalize(finalContainer.innerText || '').slice(0, 300);
+          var afterFingerprint = normalize(finalContainer.innerText || '');
           if (stillAlert || afterFingerprint === beforeFingerprint) {
             await dismissModalSafely();
             post({
@@ -2180,22 +2179,45 @@ export function buildAutoFillExternalCareerScript(options: {
     for (var i = 0; i < items.length; i++) {
       var el = items[i];
       if (!isVisible(el) || el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
-      if (el.closest('nav, header, footer') && scope === document) continue;
-      var label = cleanLabel(el.getAttribute('aria-label') || '');
-      var text = cleanLabel(el.innerText || el.textContent || el.value || '');
-      if (/sign in|log in|login|register|create account|تسجيل الدخول|إنشاء حساب|بحث|search|back|cancel|رجوع|إلغاء/i.test(text)) continue;
-      if ((label.length <= 100 && pattern.test(label)) || (text.length <= 50 && pattern.test(text))) {
+      // Only skip nav and footer (keep <header> because ATS job hero sections put the Apply button inside <header>!)
+      if (el.closest('nav, footer') && scope === document) continue;
+      var label = cleanLabel(el.getAttribute('aria-label') || '').replace(/[\\u2190-\\u21FF\\u2B00-\\u2BFF↗↘→←]/g, '').trim();
+      var text = cleanLabel(el.innerText || el.textContent || el.value || '').replace(/[\\u2190-\\u21FF\\u2B00-\\u2BFF↗↘→←]/g, '').trim();
+      if (/^(sign in|log in|login|register|create account|تسجيل الدخول|إنشاء حساب|بحث|search|back|cancel|رجوع|إلغاء)$/i.test(text)) continue;
+      if ((label.length <= 120 && pattern.test(label)) || (text.length <= 65 && pattern.test(text))) {
         return el;
       }
     }
     return null;
   }
 
+  function pickBestFormContainer() {
+    var dialogs = deepAll('dialog[open], [role="dialog"], [aria-modal="true"]').filter(isVisible);
+    for (var d = 0; d < dialogs.length; d++) {
+      if (scanUnansweredFields(dialogs[d], true).length > 0 || dialogs[d].querySelector('input, select, textarea')) {
+        return dialogs[d];
+      }
+    }
+    var forms = deepAll('form').filter(isVisible);
+    var bestForm = null;
+    var bestScore = 0;
+    for (var f = 0; f < forms.length; f++) {
+      var role = (forms[f].getAttribute('role') || '').toLowerCase();
+      if (role === 'search') continue;
+      var score = forms[f].querySelectorAll('input:not([type="hidden"]):not([type="search"]):not([type="submit"]):not([type="button"]), textarea, select, [role="combobox"]').length;
+      if (score > bestScore) {
+        bestScore = score;
+        bestForm = forms[f];
+      }
+    }
+    if (bestForm && bestScore >= 2) return bestForm;
+    return document.querySelector('main') || document.body;
+  }
+
   function hasLoginWall() {
     var pwInputs = deepAll('input[type="password"]', document).filter(isVisible);
     if (pwInputs.length === 0) return false;
     var allInputs = deepAll('input:not([type="hidden"]):not([type="password"]):not([type="checkbox"]):not([type="submit"]):not([type="button"]), textarea, select', document).filter(isVisible);
-    // If password is visible and there are very few other inputs, this is a login/signup wall
     return allInputs.length <= 4;
   }
 
@@ -2213,8 +2235,8 @@ export function buildAutoFillExternalCareerScript(options: {
   }
 
   function hasSuccessConfirmation() {
-    var txt = cleanLabel(deepText(document.body)).slice(0, 3500);
-    if (/thank you for applying|thanks for applying|application (has been )?(received|submitted|sent)|we have received your application|successfully submitted|your application is complete|تم استلام طلبك|تم إرسال طلبك|شكراً لتقديمك|تم التقديم بنجاح/i.test(txt)) {
+    var txt = cleanLabel(deepText(document.body)).slice(0, 4000);
+    if (/thank you for applying|thanks for applying|application (has been )?(received|submitted|sent)|we have received your application|we('ve| have) received your|successfully submitted|your application is complete|you have applied|تم استلام طلبك|تم إرسال طلبك|شكراً لتقديمك|تم التقديم بنجاح/i.test(txt)) {
       return true;
     }
     return false;
@@ -2223,13 +2245,21 @@ export function buildAutoFillExternalCareerScript(options: {
   function dismissCookieBanner() {
     var cookieBtn = findExtButton(
       document,
-      /^(accept all|accept cookies|accept|agree|i accept|allow all|قبول الكل|موافق|أوافق)$/i,
+      /^(accept all|accept cookies|accept|agree|i accept|allow all|got it|قبول الكل|موافق|أوافق)$/i,
       false
     );
     if (cookieBtn) {
       try { cookieBtn.click(); } catch (e) {}
     }
   }
+
+  var extCtaExactRe = /^(apply|apply now|apply for this job|apply for job|apply for position|apply for this position|apply to job|apply to this job|apply manually|start application|apply online|quick apply|easy apply|submit for apply|تقدم|تقدم الآن|التقدم للوظيفة|التقدم|التقديم|قدّم الآن|تقديم الآن|ابدأ التقديم)$/i;
+  var extCtaLooseRe = /apply for this|apply for job|apply for position|apply to this|apply now|apply manually|start application|submit for apply|التقدم للوظيفة|تقدم لهذه الوظيفة|ابدأ التقديم/i;
+
+  var extSubmitExactRe = /^(submit|submit application|submit for apply|submit & apply|submit and apply|submit my application|submit form|submit resume|submit cv|confirm & submit|confirm and submit|apply|apply now|apply for this job|send application|send my application|complete application|finish|finish application|إرسال الطلب|إرسال طلب|إرسال|تقديم الطلب|تقديم طلب|تقديم|تأكيد وإرسال|إتمام الطلب)$/i;
+  var extSubmitLooseRe = /submit application|submit for apply|submit & apply|submit and apply|submit my application|send application|send my application|confirm & submit|confirm and submit|complete application|إرسال الطلب|تقديم الطلب|تأكيد وإرسال/i;
+
+  var extNextExactRe = /^(next|next step|continue|save and continue|save & continue|proceed|review|review application|التالي|الخطوة التالية|متابعة|حفظ ومتابعة|مراجعة|مراجعة الطلب)$/i;
 
   try {
     post({ type: 'SCRIPT_PROGRESS', message: 'جاري فحص صفحة التقديم على موقع الشركة...' });
@@ -2257,18 +2287,12 @@ export function buildAutoFillExternalCareerScript(options: {
       return;
     }
 
-    // If the external page is a job description page with an "Apply" CTA and no form fields yet, click Apply!
-    var initialFields = scanUnansweredFields(document.body, true);
-    if (initialFields.length === 0 && !hasLoginWall()) {
-      var ctaBtn = findExtButton(
-        document,
-        /^(apply|apply now|apply for this job|apply manually|start application|apply online|تقدم|تقدم الآن|التقدم للوظيفة|التقديم|قدّم الآن|تقديم الآن)$/i,
-        true
-      ) || findExtButton(
-        document,
-        /apply for this|apply now|apply manually|التقدم للوظيفة|تقدم لهذه الوظيفة/i,
-        true
-      );
+    // If this is a job description landing page (0–2 stray fields like search/newsletter and no Submit button), click Apply CTA!
+    var initialFields = scanUnansweredFields(pickBestFormContainer(), true);
+    var alreadyHasSubmit = Boolean(findExtButton(document, extSubmitLooseRe, false));
+    if (initialFields.length <= 2 && !alreadyHasSubmit && !hasLoginWall()) {
+      var ctaBtn = findExtButton(document, extCtaExactRe, true) ||
+        findExtButton(document, extCtaLooseRe, true);
       if (ctaBtn) {
         post({ type: 'SCRIPT_PROGRESS', message: 'جاري ضغط زر «التقديم» داخل موقع الشركة لفتح النموذج...' });
         try {
@@ -2278,9 +2302,9 @@ export function buildAutoFillExternalCareerScript(options: {
             return window;
           };
         } catch (e) {}
-        dbg('external.cta_click', { text: cleanLabel(ctaBtn.innerText || ctaBtn.getAttribute('aria-label') || '').slice(0, 40) });
+        dbg('external.cta_click', { text: cleanLabel(ctaBtn.innerText || ctaBtn.getAttribute('aria-label') || '').slice(0, 50) });
         await humanTap(ctaBtn);
-        await sleep(2200);
+        await sleep(2400);
 
         // Handle secondary Workday/ATS modal asking "Apply Manually" vs "Autofill with Resume"
         var manualChoice = findExtButton(
@@ -2291,7 +2315,7 @@ export function buildAutoFillExternalCareerScript(options: {
         if (manualChoice) {
           dbg('external.manual_choice_click');
           await humanTap(manualChoice);
-          await sleep(2200);
+          await sleep(2400);
         }
       }
     }
@@ -2324,7 +2348,7 @@ export function buildAutoFillExternalCareerScript(options: {
       'طلب توظيف خارجي'
     ).slice(0, 120);
 
-    for (var step = 1; step <= 6; step++) {
+    for (var step = 1; step <= 10; step++) {
       if (detectCaptcha()) {
         window.ReactNativeWebView.postMessage(JSON.stringify({
           type: 'CAPTCHA_DETECTED',
@@ -2356,12 +2380,7 @@ export function buildAutoFillExternalCareerScript(options: {
         return;
       }
 
-      var container =
-        deepAll('dialog[open], [role="dialog"], [aria-modal="true"]').filter(isVisible)[0] ||
-        deepAll('form').filter(isVisible)[0] ||
-        document.querySelector('main') ||
-        document.body;
-
+      var container = pickBestFormContainer();
       var fields = scanUnansweredFields(container, true);
       dbg('external.step', { step: step, fields: fields.length, host: location.hostname });
 
@@ -2387,20 +2406,12 @@ export function buildAutoFillExternalCareerScript(options: {
 
       var needsResumeFile = hasRequiredEmptyFileUpload(container);
 
-      var nextBtn = findExtButton(
-        container,
-        /^(next|continue|save and continue|save & continue|proceed|review|التالي|متابعة|حفظ ومتابعة|مراجعة)$/i,
-        false
-      );
-      var submitBtn = findExtButton(
-        container,
-        /^(submit|submit application|apply|apply now|send application|complete application|finish|إرسال الطلب|إرسال|تقديم الطلب|تقديم|إتمام الطلب)$/i,
-        false
-      ) || findExtButton(
-        container,
-        /submit application|send application|submit my application|إرسال الطلب|تقديم الطلب/i,
-        false
-      );
+      var nextBtn = findExtButton(container, extNextExactRe, false) ||
+        findExtButton(document, extNextExactRe, false);
+      var submitBtn = findExtButton(container, extSubmitExactRe, true) ||
+        findExtButton(container, extSubmitLooseRe, true) ||
+        findExtButton(document, extSubmitExactRe, true) ||
+        findExtButton(document, extSubmitLooseRe, true);
 
       if (submitBtn && !nextBtn) {
         if (DRY_RUN) {
@@ -2438,12 +2449,12 @@ export function buildAutoFillExternalCareerScript(options: {
         }
 
         post({ type: 'SCRIPT_PROGRESS', message: 'جاري إرسال الطلب على موقع الشركة...' });
-        dbg('submit.click', { external: true });
+        dbg('submit.click', { external: true, btnText: cleanLabel(submitBtn.innerText || submitBtn.value || '').slice(0, 40) });
         await humanPause(550, 1000);
         await humanTap(submitBtn);
 
         var confirmed = false;
-        for (var cw = 0; cw < 12; cw++) {
+        for (var cw = 0; cw < 16; cw++) {
           await sleep(550);
           if (detectCaptcha()) {
             window.ReactNativeWebView.postMessage(JSON.stringify({
@@ -2453,7 +2464,7 @@ export function buildAutoFillExternalCareerScript(options: {
             }));
             return;
           }
-          if (hasSuccessConfirmation() || /thank|confirm|success|submitted|complete/i.test(location.pathname || '')) {
+          if (hasSuccessConfirmation() || /thank|confirm|success|submitted|complete|applied/i.test(location.pathname || '')) {
             confirmed = true;
             break;
           }
@@ -2493,11 +2504,11 @@ export function buildAutoFillExternalCareerScript(options: {
           return;
         }
         post({ type: 'SCRIPT_PROGRESS', message: 'الانتقال للخطوة التالية في موقع الشركة...' });
-        var beforeFp = normalize((container && container.innerText) || '').slice(0, 260);
+        var beforeFp = normalize((container && container.innerText) || '');
         await humanPause(450, 850);
         await humanTap(nextBtn);
         await sleep(1600);
-        var afterFp = normalize((document.body && document.body.innerText) || '').slice(0, 260);
+        var afterFp = normalize((document.body && document.body.innerText) || '');
         if (afterFp === beforeFp && needsResumeFile) {
           post({
             type: 'JOB_MANUAL_REQUIRED',
@@ -2533,6 +2544,27 @@ export function buildAutoFillExternalCareerScript(options: {
   } finally {
     clearInterval(heartbeat);
   }
+})();
+true;`;
+}
+
+/**
+ * Lightweight post-submit confirmation check injected if clicking Submit caused a full-page
+ * navigation (e.g. redirecting to /thanks "Thanks for applying") that tore down the prior script.
+ */
+export function buildConfirmSubmittedScript(): string {
+  return `(function() {
+  var txt = String((document.body && (document.body.innerText || document.body.textContent)) || '').replace(/\\s+/g, ' ').trim().slice(0, 4000);
+  var path = String(location.pathname || '');
+  var confirmed = /thank you for applying|thanks for applying|application (has been )?(received|submitted|sent)|we have received your application|we('ve| have) received your|successfully submitted|your application is complete|you have applied|تم استلام طلبك|تم إرسال طلبك|تم إرسال الطلب|شكراً لتقديمك|تم التقديم بنجاح/i.test(txt)
+    || /thank|confirm|success|submitted|complete|applied/i.test(path);
+  window.ReactNativeWebView && window.ReactNativeWebView.postMessage(JSON.stringify({
+    type: confirmed ? 'JOB_APPLIED' : 'JOB_MANUAL_REQUIRED',
+    reason: confirmed
+      ? 'تم تأكيد إرسال الطلب بنجاح بعد انتقال الصفحة'
+      : 'انتقلت الصفحة بعد الإرسال — تحقق من اكتمال الطلب يدوياً',
+    externalUrl: location.href
+  }));
 })();
 true;`;
 }
