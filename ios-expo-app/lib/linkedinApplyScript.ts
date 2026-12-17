@@ -31,6 +31,7 @@ export type ScriptBridgeMessage =
   | { type: 'SCRIPT_PROGRESS'; message: string; runId?: string }
   | { type: 'SCRIPT_DEBUG'; step: string; data?: unknown; runId?: string }
   | { type: 'SCRIPT_HEARTBEAT'; runId?: string }
+  | { type: 'EXTERNAL_ROUTE'; runId: string; from: string; href: string }
   | {
       type: 'PAGE_PROBE';
       token: string;
@@ -684,13 +685,16 @@ const SHARED_FORM_DOM_HELPERS = `
     if (/^(?:(?:current|your|home) )?(?:location|city|city of residence|city of residency|المدينة|الموقع|مكان الإقامة|مدينة الإقامة)(?:$|[ (،,])/i.test(name) &&
         !/relocat|preferred|website|url|code|work location/i.test(name)) return 'location';
     if (/^(?:country(?: of residence|[ ]?[/][ ]?region)?|current country|الدولة|البلد|بلد الإقامة|دولة الإقامة|الدولة[/]المنطقة|البلد[/]المنطقة)$/i.test(name)) return 'country';
-    if (/^(?:your )?(?:linkedin|لينكد إن|لنكد إن)(?:$|[ (])/i.test(name) && !/company|employ|following|experience|years|worked/i.test(name)) return 'linkedin';
+    if (!/company|employ|following|experience|years|worked/i.test(name) &&
+        /linkedin|ل[ي]?نكد[ ]?[إأا]ن/i.test(name) &&
+        (/^(?:your )?(?:linkedin|لينكد إن|لنكد إن)(?:$|[ (])/i.test(name) ||
+          /\\blink\\b|url|profile|رابط|حساب|ملف شخصي/i.test(name))) return 'linkedin';
     return '';
   }
 
   function isProfileField(field) {
     var kind = profileKind(field.label);
-    return kind === 'country' || kind === 'linkedin';
+    return kind === 'country' || kind === 'linkedin' || kind === 'location';
   }
 
   function saudiOption(value) {
@@ -713,11 +717,45 @@ const SHARED_FORM_DOM_HELPERS = `
     return fallback === 'السعودية' ? fallback : 'Saudi Arabia';
   }
 
+  function locationShell(input) {
+    return input.closest('.select__control, [class*="-control"], [role="combobox"]:not(input), .basic-typeahead, .form-group, .field, .jobs-easy-apply-form-element, [data-test-form-element]') || input.parentElement;
+  }
+
+  function locationError(input) {
+    var root = input.getRootNode();
+    var ids = [input.getAttribute('aria-errormessage'), input.getAttribute('aria-describedby')].filter(Boolean).join(' ').split(/\\s+/);
+    var invalid = input.getAttribute('aria-invalid') === 'true';
+    var rejected = /please enter a valid|invalid (?:answer|city|location)|select (?:a|an) (?:valid |suggested )?(?:location|city|option) from|not a valid|no matching (?:city|location)|أدخل إجابة صالحة|إجابة غير صالحة|اختر من القائمة|الرجاء اختيار المدينة/i;
+    var check = function(node) {
+      if (!node || !isVisible(node)) return '';
+      var msg = cleanLabel(node.innerText || node.textContent || '');
+      if (!msg) return '';
+      var explicit = node.matches('[role="alert"], .field-error, .artdeco-inline-feedback--error, [class*="error-message"], [class*="invalid-feedback"]');
+      return rejected.test(msg) || (explicit && /required|invalid|please select|error|مطلوب|غير صالح/i.test(msg)) ||
+        (invalid && node.id && node.id === input.getAttribute('aria-errormessage')) ? msg.slice(0, 120) : '';
+    };
+    for (var i = 0; i < ids.length; i++) {
+      if (!ids[i]) continue;
+      var err = check((root.getElementById && root.getElementById(ids[i])) || document.getElementById(ids[i]));
+      if (err) return err;
+    }
+    var shell = locationShell(input);
+    if (shell && shell.querySelectorAll('input:not([type="hidden"]), select, textarea').length <= 1) {
+      var notices = shell.querySelectorAll('[role="alert"], [class*="error" i], [class*="invalid" i], .artdeco-inline-feedback, small, span');
+      for (var j = 0; j < notices.length; j++) {
+        var message = check(notices[j]);
+        if (message) return message;
+      }
+      if (rejected.test(shell.innerText || '')) return 'لم يقبل النموذج قيمة حقل المدينة';
+    }
+    if (input.validity && !input.validity.valid && (input.value || input.validity.customError)) {
+      return input.validationMessage || 'صيغة المدينة غير مقبولة';
+    }
+    return invalid ? 'حقل المدينة مرفوض من الموقع' : '';
+  }
+
   function invalidLocation(input) {
-    var nearby = input.parentElement;
-    return input.getAttribute('aria-invalid') === 'true' ||
-      Boolean(extractFieldErrorText(input)) ||
-      /please enter a valid answer|أدخل إجابة صالحة/i.test(nearby && nearby.innerText || '');
+    return Boolean(locationError(input));
   }
 
   function hasLocationSuggestions(input) {
@@ -725,18 +763,53 @@ const SHARED_FORM_DOM_HELPERS = `
       Boolean(input.closest('[role="combobox"]')) ||
       input.getAttribute('aria-haspopup') === 'listbox' ||
       ['aria-autocomplete', 'aria-controls', 'aria-owns'].some(function(attr) {
-        return input.getAttribute(attr) !== null;
+        var val = (input.getAttribute(attr) || '').trim();
+        return val !== '' && (attr !== 'aria-autocomplete' || !/^(none|off)$/i.test(val));
       });
+  }
+
+  function selectedLocation(input) {
+    var shell = locationShell(input);
+    if (!shell) return false;
+    var item = shell.querySelector('.select__single-value, [class*="singleValue"], [data-selected="true"], .artdeco-typeahead__pill, [class*="selected-value"]');
+    return Boolean(item && isVisible(item) && /riyadh|الرياض/i.test(item.textContent));
   }
 
   async function chooseLocation(input) {
     await scrollInsideModalSafely(input);
-    var selector = '[role="option"], [role="listbox"] li, .basic-typeahead__selectable, .search-typeahead-v2__hit, .select__option, [data-option-index], [class*="-option"]';
+    var cityPattern = /(?:^|[^a-z])riyadh(?:$|[^a-z])|الرياض/i;
+    var selector = '[role="option"], [role="listbox"] li, .basic-typeahead__selectable, .search-typeahead-v2__hit, .select__option, [data-option-index], [class$="-option"], .pac-item';
     function options() {
-      var id = input.getAttribute('aria-controls') || input.getAttribute('aria-owns');
-      var root = (id && document.getElementById(id)) || document;
-      return deepAll(selector, root).filter(function(o) {
-        return isVisible(o) && o.getAttribute('aria-disabled') !== 'true' && !o.disabled && normalize(o.textContent);
+      var owner = input.closest('[role="combobox"]');
+      var ids = [input, owner].filter(Boolean).map(function(node) {
+        return [node.getAttribute('aria-controls'), node.getAttribute('aria-owns')].filter(Boolean).join(' ');
+      }).join(' ').trim().split(/\\s+/);
+      var tree = input.getRootNode();
+      var roots = ids.filter(Boolean).map(function(id) {
+        return (tree.getElementById && tree.getElementById(id)) || document.getElementById(id);
+      }).filter(Boolean);
+      function visibleOptions(scope) {
+        return deepAll(selector, scope).filter(function(o) {
+          return isVisible(o) && o.getAttribute('aria-disabled') !== 'true' && !o.disabled && normalize(o.textContent);
+        });
+      }
+      var linked = roots.flatMap(visibleOptions);
+      if (linked.length) return linked;
+      var shell = locationShell(input);
+      var local = shell && shell.querySelectorAll('input:not([type="hidden"]), select, textarea').length <= 1 ? visibleOptions(shell) : [];
+      // A list belonging to another control must not invalidate a plain City field.
+      var candidates = local.length ? local : visibleOptions(document);
+      return candidates.filter(function(o) {
+        var list = o.closest('[role="listbox"]');
+        if (list && list.id && ids.indexOf(list.id) < 0) {
+          var claimed = deepAll('[aria-controls], [aria-owns]', document).some(function(node) {
+            return node !== input && node !== owner &&
+              ((node.getAttribute('aria-controls') || '') + ' ' + (node.getAttribute('aria-owns') || '')).split(/\\s+/).includes(list.id);
+          });
+          if (claimed) return false;
+        }
+        if (list && list.getAttribute('aria-label') && !/city|location|المدينة|الموقع/i.test(list.getAttribute('aria-label')) && !cityPattern.test(o.textContent)) return false;
+        return cityPattern.test(o.textContent) || (local.length && hasLocationSuggestions(input));
       });
     }
     function key(type, name) {
@@ -750,62 +823,95 @@ const SHARED_FORM_DOM_HELPERS = `
       input.dispatchEvent(new Event('change', { bubbles: true }));
       if (document.activeElement === input) input.blur();
       else input.dispatchEvent(new FocusEvent('blur'));
-      await sleep(320);
-      if (invalidLocation(input) || input.getAttribute('aria-expanded') === 'true') return false;
-      if (option && option.isConnected && isVisible(option) && option.getAttribute('aria-selected') !== 'true') return false;
-      var shell = input.closest('.select__control, [class*="-control"], [class*="typeahead"], .field, .form-group');
-      var selected = shell && shell.querySelector('.select__single-value, [class*="singleValue"], [data-selected="true"]');
-      return Boolean((option && option.getAttribute('aria-selected') === 'true') ||
-        /riyadh|الرياض/i.test(input.value || (selected && selected.textContent) || ''));
+      // Controlled fields may clear the query and render the selected city in a sibling.
+      for (var i = 0; i < 12; i++) {
+        await sleep(100);
+        if (i < 5 || invalidLocation(input)) continue;
+        if (selectedLocation(input)) return true;
+        if (!input.isConnected) return false;
+        var selected = option && option.getAttribute('aria-selected') === 'true';
+        if (selected) return true;
+        if (option && option.isConnected && isVisible(option) && input.getAttribute('aria-expanded') !== 'false') continue;
+        if (cityPattern.test(input.value)) return true;
+      }
+      return false;
     }
     var arabic = Boolean(input.closest('[dir="rtl"]')) || /^ar/i.test((input.closest('[lang]') || document.documentElement).lang || '') ||
       /[ء-ي]/.test(labelForControl(input)) || options().some(function(o) { return /[ء-ي]/.test(o.textContent); });
+    if (!input.dataset.saiFirstCity) input.dataset.saiFirstCity = arabic ? 'الرياض' : 'Riyadh';
+    arabic = input.dataset.saiFirstCity === 'الرياض';
     while (Number(input.dataset.saiLocationTries || 0) < 2) {
       var attempt = Number(input.dataset.saiLocationTries || 0) + 1;
       input.dataset.saiLocationTries = String(attempt);
       var query = attempt === 1 ? (arabic ? 'الرياض' : 'Riyadh') : (arabic ? 'Riyadh' : 'الرياض');
+      dbg('city.try', { attempt: attempt, language: /[ء-ي]/.test(query) ? 'ar' : 'en' });
       focus();
-      if (input.value || attempt === 2) setNativeInputValue(input, '', true);
+      if (input.value && input.value !== query) setNativeInputValue(input, '', true);
       key('keydown', query.slice(-1));
       setNativeInputValue(input, query, true);
       key('keyup', query.slice(-1));
       var deadline = Date.now() + 2500;
       var match = null;
+      var sawChoices = false;
       do {
         var list = options();
-        if (list.length) input.dataset.saiLocationOptions = '1';
-        match = list.find(function(o) { return /riyadh|الرياض/i.test(o.textContent); });
+        if (list.length) {
+          input.dataset.saiLocationOptions = '1';
+          sawChoices = true;
+        }
+        match = list.find(function(o) { return cityPattern.test(o.textContent); });
         if (match) break;
-        await sleep(80);
+        await sleep(100);
       } while (Date.now() < deadline);
-      // A plain City input can accept text. Check again after change and blur trigger validation.
-      if (!match && !hasLocationSuggestions(input) && !invalidLocation(input) &&
-          await commit(null) && !hasLocationSuggestions(input)) return true;
-      if (match) {
+      if (!match && !sawChoices && !input.dataset.saiLocationOptions) {
+        if (await commit(null)) {
+          dbg('city.accepted', { mode: 'text', attempt: attempt });
+          return true;
+        }
+      } else if (match) {
         ['pointerdown', 'mousedown', 'mouseup', 'click'].forEach(function(type) {
           var EventClass = type === 'pointerdown' && window.PointerEvent || MouseEvent;
           match.dispatchEvent(new EventClass(type, { bubbles: true, cancelable: true, view: window, pointerType: 'mouse' }));
         });
-        await sleep(100);
-        if (await commit(match)) return true;
-        if (invalidLocation(input) && attempt === 1) continue;
-        focus();
-        setNativeInputValue(input, query, true);
-        await sleep(180);
-        var first = options()[0];
-        if (first && /riyadh|الرياض/i.test(first.textContent)) {
-          key('keydown', 'ArrowDown'); key('keyup', 'ArrowDown');
-          key('keydown', 'Enter'); key('keyup', 'Enter');
-          await sleep(100);
-          if (await commit(first)) return true;
+        await sleep(120);
+        if (await commit(match)) {
+          dbg('city.accepted', { mode: 'option', attempt: attempt });
+          return true;
+        }
+        if (input.isConnected && !invalidLocation(input)) {
+          focus();
+          if (!input.value) setNativeInputValue(input, query, true);
+          await sleep(200);
+          var first = options()[0];
+          if (first && cityPattern.test(first.textContent)) {
+            key('keydown', 'ArrowDown'); key('keyup', 'ArrowDown');
+            var activeId = input.getAttribute('aria-activedescendant');
+            var active = activeId ? document.getElementById(activeId) : first;
+            if (active && cityPattern.test(active.textContent)) {
+              key('keydown', 'Enter'); key('keyup', 'Enter');
+              if (await commit(first)) return true;
+            }
+          }
         }
       }
-      setNativeInputValue(input, '', true);
-      input.blur();
-      await sleep(100);
+      dbg('city.rejected', { attempt: attempt, reason: locationError(input) || (sawChoices ? 'لم يثبت اختيار المدينة من القائمة' : 'الموقع أزال النص') });
+      if (!input.isConnected) break;
     }
     return false;
   }
+  function optionKey(value) {
+    return normalize(value || '').replace(/^[*]+|[*]+$/g, '').trim().toLowerCase();
+  }
+
+  function uniqueOption(items, text, value) {
+    var key = optionKey(value);
+    if (!key) return null;
+    var matches = items.filter(function(item) {
+      return !item.disabled && item.getAttribute('aria-disabled') !== 'true' && optionKey(text(item)) === key;
+    });
+    return matches.length === 1 ? matches[0] : null;
+  }
+
   async function applyComboboxAnswer(el, value, isSaudiCountry) {
     if (!el || !value) return false;
     try {
@@ -846,16 +952,7 @@ const SHARED_FORM_DOM_HELPERS = `
             return saudiOption(o.textContent) || saudiOption(o.getAttribute('data-value'));
           }) || null;
         }
-        var match = options.find(function(o) { return normalize(o.textContent || '').toLowerCase() === normalized; });
-        if (!match) match = options.find(function(o) { return normalize(o.textContent || '').toLowerCase().indexOf(normalized) !== -1; });
-        if (!match && primaryToken.length >= 3) {
-          match = options.find(function(o) { return normalize(o.textContent || '').toLowerCase().indexOf(primaryToken) !== -1; });
-        }
-        if (!match) match = options.find(function(o) {
-          var ot = normalize(o.textContent || '').toLowerCase();
-          return ot.length > 2 && normalized.indexOf(ot) !== -1;
-        });
-        return match || null;
+        return uniqueOption(options, function(o) { return o.textContent; }, value);
       }
 
       var target = findMatchingOption();
@@ -873,13 +970,6 @@ const SHARED_FORM_DOM_HELPERS = `
             await sleep(250);
             target = findMatchingOption();
             if (target) break;
-          }
-          // If async menu opened with at least one matching-prefix option, try ArrowDown+Enter fallback
-          if (!target) {
-            var visOpts = getVisibleOptions();
-            if (visOpts.length > 0 && primaryToken.length >= 3 && normalize(visOpts[0].textContent || '').toLowerCase().indexOf(primaryToken) !== -1) {
-              target = visOpts[0];
-            }
           }
         }
       }
@@ -1191,7 +1281,8 @@ const SHARED_FORM_DOM_HELPERS = `
       if (profile === 'location' && el.tagName === 'INPUT') {
         isCombobox = isCombobox || hasLocationSuggestions(el);
         retryLocation = invalidLocation(el);
-        if (retryLocation) delete el.dataset.saiFilled;
+        if (!retryLocation && (selectedLocation(el) || normalize(el.value))) continue;
+        if (retryLocation || !normalize(el.value)) delete el.dataset.saiFilled;
       }
 
       if (el.tagName === 'SELECT') {
@@ -1232,8 +1323,7 @@ const SHARED_FORM_DOM_HELPERS = `
         var comboVal = normalize(el.value || el.innerText || '');
         var comboPlaceholder = !comboVal || /^(select an option|select|please select|choose|اختر|اختيار|--)/i.test(comboVal) ||
           (profile === 'country' && (profileKind(comboVal) === 'country' || /^يرجى اختيار/.test(comboVal)));
-        if (!comboPlaceholder && !(profile === 'location' &&
-          (invalidLocation(el) || (!el.dataset.saiFilled && /riyadh|الرياض/i.test(comboVal))))) continue;
+        if (!comboPlaceholder && !retryLocation) continue;
         var comboLbl = fieldLabel;
         if (!comboLbl) continue;
         var comboReq = isControlRequired(el, comboLbl);
@@ -1591,10 +1681,11 @@ const SHARED_FORM_DOM_HELPERS = `
   }
 
   function requestAnswersFromNativeAgent(jobTitle, company, fields, pageContext) {
-    if (fields.every(function(f) {
+    fields = fields.filter(function(f) {
       var field = findFieldElement(document, f.id);
-      return field && field.tagName === 'INPUT' && profileKind(f.label) === 'location';
-    })) {
+      return !(field && field.tagName === 'INPUT' && profileKind(f.label) === 'location');
+    });
+    if (!fields.length) {
       return Promise.resolve({ answers: [], errorNote: '' });
     }
     return new Promise(function(resolve) {
@@ -1604,7 +1695,7 @@ const SHARED_FORM_DOM_HELPERS = `
         delete window.__SAI_PENDING_AGENT__[reqId];
         dbg('agent.timeout', { requestId: reqId });
         resolve({ answers: [], errorNote: 'انتهت مهلة استجابة الوكيل الذكي' });
-      }, 40000);
+      }, 105000); // Two Groq calls, two Gemini attempts and retry delay.
 
       window.__SAI_PENDING_AGENT__[reqId] = function(answers, errorNote) {
         clearTimeout(timer);
@@ -1666,7 +1757,14 @@ const SHARED_FORM_DOM_HELPERS = `
           filledCount += 1;
           await paceBetweenQuestions();
         } else {
-          throw new Error(f.label + ' — ' + (extractFieldErrorText(locationInput) || 'تعذر اعتماد الرياض من القائمة بعد محاولتين'));
+          var cityFailure = locationError(locationInput) || (locationInput.isConnected
+            ? 'تعذر اعتماد الرياض بعد محاولتين' : 'أعاد الموقع إنشاء حقل المدينة أثناء التعديل');
+          if (f.required || invalidLocation(locationInput)) {
+            if (!unanswerableReason) {
+              unanswerableReason = f.label + ' — ' + cityFailure;
+              failedQuestionLabel = f.label;
+            }
+          }
         }
         continue;
       }
@@ -1700,7 +1798,7 @@ const SHARED_FORM_DOM_HELPERS = `
           var otherLanguage = ans.value === 'السعودية' ? 'Saudi Arabia' : 'السعودية';
           comboOk = await applyComboboxAnswer(el, otherLanguage, true);
         }
-        if (!comboOk && kind !== 'country' && el.tagName === 'INPUT') {
+        if (!comboOk && kind !== 'country' && !f.options?.length && !hasLocationSuggestions(el) && el.tagName === 'INPUT') {
           // Last-resort direct text entry for free-text combobox inputs
           await humanFillInput(el, String(ans.value || ''));
           comboOk = Boolean(normalize(el.value || ''));
@@ -1718,18 +1816,10 @@ const SHARED_FORM_DOM_HELPERS = `
 
       if (f.kind === 'select') {
         await scrollInsideModalSafely(el);
-        var targetLower = String(ans.value || '').trim().toLowerCase();
         var choices = Array.prototype.slice.call(el.options || []);
-        // Read the live list, including options beyond the 25 sent to the agent.
         var opt = isSaudiCountry ? choices.find(function(o) {
           return !o.disabled && (saudiOption(o.textContent) || saudiOption(o.value));
-        }) : choices.find(function(o) {
-          return (o.textContent || '').trim().toLowerCase() === targetLower ||
-            (o.value || '').trim().toLowerCase() === targetLower;
-        }) || choices.find(function(o) {
-          var ot = (o.textContent || '').trim().toLowerCase();
-          return ot && targetLower && (ot.indexOf(targetLower) !== -1 || targetLower.indexOf(ot) !== -1);
-        });
+        }) : uniqueOption(choices, function(o) { return o.textContent; }, ans.value);
         if (opt) {
           el.value = opt.value;
           el.dispatchEvent(new Event('change', { bubbles: true }));
@@ -1745,10 +1835,14 @@ const SHARED_FORM_DOM_HELPERS = `
       }
 
       if (f.kind === 'text' || f.kind === 'textarea' || f.kind === 'number') {
-        var cleanVal = f.kind === 'number'
-          ? (String(ans.value || '').replace(/[^\\d.]/g, '') || String(ans.value || ''))
-          : String(ans.value || '');
-        if (!cleanVal) continue;
+        var cleanVal = String(ans.value == null ? '' : ans.value).trim();
+        if (!cleanVal || (f.kind === 'number' && !/^-?[0-9]+(?:[.][0-9]+)?$/.test(cleanVal))) {
+          if (f.required && !unanswerableReason) {
+            unanswerableReason = 'قيمة غير صالحة للحقل: ' + f.label.slice(0, 80);
+            failedQuestionLabel = f.label.slice(0, 100);
+          }
+          continue;
+        }
         if (el.isContentEditable) {
           await scrollInsideModalSafely(el);
           el.textContent = cleanVal;
@@ -1769,24 +1863,9 @@ const SHARED_FORM_DOM_HELPERS = `
         var toggleBtns = deepAll('[data-sai-toggle-group="' + f.id.replace(/"/g, '\\\\"') + '"]', container || document);
         var taggedAria = deepAll('[data-sai-aria-radio-group="' + f.id.replace(/"/g, '\\\\"') + '"]', container || document);
         var ariaRadios = taggedAria.length > 0 ? taggedAria : ((radios.length === 0 && toggleBtns.length === 0) ? Array.prototype.slice.call(el.querySelectorAll('[role="radio"]')) : []);
-        var chosen = null;
-        for (var r = 0; r < radios.length; r++) {
-          var rLabel = labelForControl(el, radios[r]).toLowerCase();
-          var rVal = normalize(radios[r].value || '').toLowerCase();
-          if (rLabel === targetRadio || rVal === targetRadio) {
-            chosen = radios[r];
-            break;
-          }
-        }
-        if (!chosen) {
-          for (var r2 = 0; r2 < radios.length; r2++) {
-            var rLabel2 = labelForControl(el, radios[r2]).toLowerCase();
-            if (rLabel2 && targetRadio && (rLabel2.indexOf(targetRadio) !== -1 || targetRadio.indexOf(rLabel2) !== -1)) {
-              chosen = radios[r2];
-              break;
-            }
-          }
-        }
+        var chosen = uniqueOption(radios, function(radio) {
+          return labelForControl(el, radio) || radio.value;
+        }, targetRadio);
         if (chosen) {
           var assocLabel = null;
           if (chosen.id) {
@@ -1839,14 +1918,9 @@ const SHARED_FORM_DOM_HELPERS = `
           filledCount += 1;
           await paceBetweenQuestions();
         } else if (toggleBtns.length > 0) {
-          var chosenToggle = null;
-          for (var tb = 0; tb < toggleBtns.length; tb++) {
-            var tbTxt = cleanLabel(toggleBtns[tb].innerText || toggleBtns[tb].textContent || '').toLowerCase();
-            if (tbTxt === targetRadio || (tbTxt && targetRadio && (tbTxt.indexOf(targetRadio) !== -1 || targetRadio.indexOf(tbTxt) !== -1))) {
-              chosenToggle = toggleBtns[tb];
-              break;
-            }
-          }
+          var chosenToggle = uniqueOption(toggleBtns, function(btn) {
+            return cleanLabel(btn.innerText || btn.textContent || '');
+          }, targetRadio);
           if (chosenToggle) {
             await humanTap(chosenToggle);
             el.dataset.saiFilled = '1';
@@ -1857,14 +1931,9 @@ const SHARED_FORM_DOM_HELPERS = `
             failedQuestionLabel = f.label.slice(0, 100);
           }
         } else if (ariaRadios.length > 0) {
-          var chosenAria = null;
-          for (var ar = 0; ar < ariaRadios.length; ar++) {
-            var arTxt = normalize(ariaRadios[ar].innerText || ariaRadios[ar].getAttribute('aria-label') || '').toLowerCase();
-            if (arTxt === targetRadio || (arTxt && targetRadio && (arTxt.indexOf(targetRadio) !== -1 || targetRadio.indexOf(arTxt) !== -1))) {
-              chosenAria = ariaRadios[ar];
-              break;
-            }
-          }
+          var chosenAria = uniqueOption(ariaRadios, function(btn) {
+            return btn.innerText || btn.getAttribute('aria-label') || '';
+          }, targetRadio);
           if (chosenAria) {
             await humanTap(chosenAria);
             el.dataset.saiFilled = '1';
@@ -2416,6 +2485,13 @@ export function buildProcessCurrentJobScript(options: {
 
   function findVisibleValidationAlert(container) {
     if (!container) return null;
+    var cityControls = deepAll('input:not([type="hidden"])', container).filter(isVisible);
+    for (var c = 0; c < cityControls.length; c++) {
+      var city = cityControls[c];
+      if (profileKind(labelForControl(container, city)) === 'location' && invalidLocation(city)) {
+        return locationError(city);
+      }
+    }
     var alerts = Array.prototype.slice.call(container.querySelectorAll('[role="alert"], [aria-invalid="true"]'));
     for (var i = 0; i < alerts.length; i++) {
       var al = alerts[i];
@@ -2724,6 +2800,21 @@ export function buildProcessCurrentJobScript(options: {
       if (step > 1) {
         var stepModalCheck = await resetModalScrollAndCheckBlank(container);
         if (stepModalCheck.blank) {
+          // A one-button review step can be shorter than the blank-screen height threshold.
+          // Keep the full paint recovery, then confirm the live button is actually on screen.
+          var liveReview = getActiveApplyContainer();
+          var reviewButton = liveReview && findActionElement(liveReview, easySubmitPattern, false);
+          if (reviewButton && isVisible(reviewButton) && !reviewButton.disabled &&
+              liveReview.getBoundingClientRect().height < 40) {
+            var box = reviewButton.getBoundingClientRect();
+            var hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+            if (hit && (hit === reviewButton || reviewButton.contains(hit))) {
+              container = liveReview;
+              stepModalCheck = { blank: false };
+            }
+          }
+        }
+        if (stepModalCheck.blank) {
           post({
             type: 'JOB_MANUAL_REQUIRED',
             reason: 'ظهرت شاشة بيضاء داخل نافذة التقديم السريع في الخطوة ' + step + '',
@@ -2787,6 +2878,16 @@ export function buildProcessCurrentJobScript(options: {
       // 2. Always check for final Submit button BEFORE deciding to leave — NEVER move on without pressing Submit when ready!
       var submitBtn = await findEasySubmitButton(container);
       if (submitBtn) {
+        if (stepUnanswerable && scanUnansweredFields(container, false).length > 0) {
+          post({
+            type: 'JOB_MANUAL_REQUIRED',
+            reason: 'تعذر استكمال الحقول قبل الإرسال: ' + stepUnanswerable,
+            questionLabel: stepFailedQuestion || undefined,
+            resolvedJobId: resolvedJobId
+          });
+          return;
+        }
+
         if (DRY_RUN) {
           await dismissModalSafely();
           post({
@@ -2794,16 +2895,6 @@ export function buildProcessCurrentJobScript(options: {
             reason: aiAnswersUsedCount > 0
               ? ('نجحت التجربة — أجاب الوكيل الذكي على ' + aiAnswersUsedCount + ' أسئلة ووصل لزر الإرسال (لم يتم الإرسال)')
               : 'نجحت التجربة — النموذج جاهز بسيرتك المحفوظة بدون أسئلة إضافية (لم يتم الإرسال)',
-            resolvedJobId: resolvedJobId
-          });
-          return;
-        }
-
-        if (stepUnanswerable && scanUnansweredFields(container, false).length > 0) {
-          post({
-            type: 'JOB_MANUAL_REQUIRED',
-            reason: 'تعذر استكمال الحقول قبل الإرسال: ' + stepUnanswerable,
-            questionLabel: stepFailedQuestion || undefined,
             resolvedJobId: resolvedJobId
           });
           return;
@@ -2839,7 +2930,7 @@ export function buildProcessCurrentJobScript(options: {
               return;
             }
             var bodyNow = cleanLabel(deepText(document.body));
-            if (easyConfirmPattern.test(bodyNow) || findAppliedMarker() || !getActiveApplyContainer()) {
+            if (easyConfirmPattern.test(bodyNow) || findAppliedMarker()) {
               confirmed = true;
               break;
             }
@@ -2853,7 +2944,7 @@ export function buildProcessCurrentJobScript(options: {
           if (confirmed) break;
 
           var retryModal = getActiveApplyContainer();
-          if (retryModal && submitTry < 2) {
+          if (retryModal && submitTry < 2 && findVisibleValidationAlert(retryModal)) {
             rejectMissingOtp(retryModal);
             var missedAfterSubmit = scanUnansweredFields(retryModal, false);
             if (missedAfterSubmit.length > 0 && AI_ENABLED) {
@@ -2935,11 +3026,20 @@ export function buildProcessCurrentJobScript(options: {
 
       // If LinkedIn surfaced a validation error, OTP, or missed Yes/No radio, solve it before moving on!
       var updatedContainer = getActiveApplyContainer();
+      for (var aw = 0; aw < 20; aw++) {
+        if (updatedContainer && (findVisibleValidationAlert(updatedContainer) ||
+          normalize(updatedContainer.innerText) !== beforeFingerprint ||
+          findActionElement(updatedContainer, easySubmitPattern, false))) break;
+        await sleep(300);
+        updatedContainer = getActiveApplyContainer();
+      }
       if (updatedContainer) {
         rejectMissingOtp(updatedContainer);
         var alertMsg = findVisibleValidationAlert(updatedContainer);
-        if (alertMsg && AI_ENABLED) {
-          var retryFields = scanUnansweredFields(updatedContainer, true);
+        if (alertMsg) {
+          var retryFields = scanUnansweredFields(updatedContainer, true).filter(function(f) {
+            return AI_ENABLED || isProfileField(f);
+          });
           if (retryFields.length > 0) {
             post({ type: 'SCRIPT_PROGRESS', message: 'الوكيل الذكي يكمّل الحقول المتبقية...' });
             var retryResp = await requestAnswersFromNativeAgent(
@@ -3156,7 +3256,7 @@ export function buildAutoFillExternalCareerScript(options: {
   function pickBestFormContainer() {
     var dialogs = deepAll('dialog[open], [role="dialog"], [aria-modal="true"]').filter(isVisible);
     for (var d = 0; d < dialogs.length; d++) {
-      if (scanUnansweredFields(dialogs[d], true).length > 0 || dialogs[d].querySelector('input, select, textarea')) {
+      if (dialogs[d].querySelector('input:not([type="hidden"]), select, textarea, [role="combobox"], [role="radio"]')) {
         return dialogs[d];
       }
     }
@@ -3172,8 +3272,96 @@ export function buildAutoFillExternalCareerScript(options: {
         bestForm = forms[f];
       }
     }
-    if (bestForm && bestScore >= 2) return bestForm;
+    if (bestForm && (bestScore >= 2 || findExtButton(bestForm, extNextExactRe, true) ||
+        findExtButton(bestForm, extSubmitExactRe, true))) return bestForm;
     return document.querySelector('main') || document.body;
+  }
+
+  var extFinalRe = /^(submit|submit application|submit my application|submit form|send application|finish application|complete application|إرسال الطلب|ارسال الطلب|تقديم الطلب|إرسال|ارسال|تأكيد وإرسال)$/i;
+
+  function findNext(scope) {
+    var own = findExtButton(scope, extNextExactRe, true, false);
+    if (own) return own;
+    var outside = findExtButton(document, extNextExactRe, false, false);
+    if (!outside || outside.closest('nav, [aria-roledescription="carousel"], [class*="carousel" i]')) return null;
+    if (outside.form && scope.tagName === 'FORM' && outside.form !== scope) return null;
+    return outside;
+  }
+
+  function hasApplicationUI(scope) {
+    var inputs = deepAll('input:not([type="hidden"]):not([type="search"]):not([type="button"]):not([type="submit"]), textarea, select, [role="combobox"]', scope)
+      .filter(function(el) { return isVisible(el) && !el.closest('[role="search"], nav, footer'); });
+    if (inputs.length || findExtButton(scope, extFinalRe, false)) return true;
+    return Boolean(findNext(scope) && (scope.tagName === 'FORM' || scope.getAttribute('role') === 'dialog'));
+  }
+
+  function externalFingerprint(scope) {
+    var title = deepAll('h1, h2, h3, legend, [aria-current="step"]', scope).filter(isVisible)
+      .map(function(node) { return cleanLabel(node.innerText).slice(0, 60); }).slice(0, 3).join('|');
+    return (title + '|' + deepAll('input:not([type="hidden"]), select, textarea, button, [role="combobox"], [role="button"]', scope)
+      .filter(isVisible).map(function(node) {
+        return [node.tagName, node.type, node.name, labelForControl(scope, node) || node.innerText || ''].join(':');
+      }).join('|')).slice(0, 1200);
+  }
+
+  function currentValidation(scope) {
+    var items = deepAll('[aria-invalid="true"], [role="alert"], .field-error, .invalid-feedback, input:invalid, select:invalid, textarea:invalid', scope).filter(isVisible);
+    for (var i = 0; i < items.length; i++) {
+      var node = items[i];
+      if (node.matches('input, select, textarea')) {
+        var label = labelForControl(scope, node);
+        var detail = node.validationMessage || extractFieldErrorText(node) || '';
+        return cleanLabel([label, detail].filter(Boolean).join(' — ')).slice(0, 160) || 'رفض الموقع قيمة حقل إلزامي';
+      }
+      var message = cleanLabel(node.innerText);
+      if (message && /error|invalid|required|please enter|please select|مطلوب|خطأ|صالح|يرجى/i.test(message)) return message.slice(0, 160);
+    }
+    return '';
+  }
+
+  async function waitForExternalUI(allowLanding) {
+    var deadline = Date.now() + 12000;
+    do {
+      var scope = pickBestFormContainer();
+      if (hasApplicationUI(scope) || hasLoginWall() || hasSuccessConfirmation() || detectCaptcha()) return;
+      if (allowLanding && findExtButton(document, extCtaExactRe, true)) return;
+      rejectMissingOtp(document);
+      await sleep(300);
+    } while (Date.now() < deadline);
+  }
+
+  async function waitForExternalAction(previous, key) {
+    var deadline = Date.now() + 9000;
+    do {
+      var scope = pickBestFormContainer();
+      rejectMissingOtp(document);
+      if (scope !== previous || externalFingerprint(scope) !== key || hasSuccessConfirmation() || detectCaptcha() || hasLoginWall()) return 'changed';
+      if (findNext(scope) || findExtButton(scope, extSubmitExactRe, false, true) || findExtButton(document, extFinalRe, false)) return 'ready';
+      await sleep(250);
+    } while (Date.now() < deadline);
+    return 'unavailable';
+  }
+
+  async function waitForChange(before, button) {
+    var deadline = Date.now() + 12500;
+    await sleep(450);
+    do {
+      rejectMissingOtp(document);
+      var scope = pickBestFormContainer();
+      if (hasSuccessConfirmation() || hasLoginWall() || detectCaptcha()) return 'changed';
+      if (externalFingerprint(scope) !== before && hasApplicationUI(scope)) {
+        await sleep(350);
+        return 'changed';
+      }
+      var error = currentValidation(scope);
+      if (error) {
+        dbg('external.validation', { message: error });
+        return 'validation';
+      }
+      await sleep(300);
+    } while (Date.now() < deadline);
+    if (!button.isConnected || button.disabled || button.getAttribute('aria-disabled') === 'true') return 'loading';
+    return 'unchanged';
   }
 
   function hasLoginWall() {
@@ -3202,7 +3390,7 @@ export function buildAutoFillExternalCareerScript(options: {
 
   function hasSuccessConfirmation() {
     var txt = cleanLabel(deepText(document.body)).slice(0, 4000);
-    if (/thank you for applying|thanks for applying|application (has been )?(received|submitted|sent)|we have received your application|we('ve| have) received your|successfully submitted|your application is complete|you have applied|تم استلام طلبك|تم إرسال طلبك|تم ارسال طلبك|شكراً لتقديمك|شكرا لتقديمك|تم التقديم بنجاح/i.test(txt)) {
+    if (/thank you for applying|thanks for applying|application (?:has been |was )?(?:successfully )?(?:received|submitted|sent)|we('ve| have) received your application|you have successfully applied|تم تقديم طلبك بنجاح|تم استلام طلبك|تم إرسال طلبك|تم ارسال طلبك|شكراً لتقديمك|شكرا لتقديمك|تم التقديم بنجاح/i.test(txt)) {
       return true;
     }
     return false;
@@ -3211,7 +3399,7 @@ export function buildAutoFillExternalCareerScript(options: {
   function dismissCookieBanner() {
     var cookieBtn = findExtButton(
       document,
-      /^(accept all|accept cookies|accept|agree|i accept|allow all|got it|قبول الكل|موافق|أوافق|اوافق)$/i,
+      /^(accept all cookies|allow all cookies|accept all|accept cookies|accept|agree|i accept|allow all|got it|قبول الكل|موافق|أوافق|اوافق)$/i,
       false
     );
     if (cookieBtn) {
@@ -3254,10 +3442,13 @@ export function buildAutoFillExternalCareerScript(options: {
       return;
     }
 
-    // If this is a job description landing page (0–2 stray fields like search/newsletter and no Submit button), click Apply CTA!
-    var initialFields = scanUnansweredFields(pickBestFormContainer(), true);
-    var alreadyHasSubmit = Boolean(findExtButton(document, extSubmitLooseRe, false));
-    if (initialFields.length <= 2 && !alreadyHasSubmit && !hasLoginWall()) {
+    // Let a delayed application mount. A sticky Apply link can still be visible above a live form.
+    await waitForExternalUI(true);
+    rejectMissingOtp(document);
+    var initialScope = pickBestFormContainer();
+    var initialFields = scanUnansweredFields(initialScope, true);
+    var formActive = hasApplicationUI(initialScope);
+    if (!formActive && initialFields.length <= 2 && !hasLoginWall()) {
       var ctaBtn = findExtButton(document, extCtaExactRe, true) ||
         findExtButton(document, extCtaLooseRe, true);
       if (ctaBtn) {
@@ -3269,7 +3460,8 @@ export function buildAutoFillExternalCareerScript(options: {
             return window;
           };
         } catch (e) {}
-        dbg('external.cta_click', { text: cleanLabel(ctaBtn.innerText || ctaBtn.getAttribute('aria-label') || '').slice(0, 50) });
+        dbg('external.cta_click', { path: location.pathname, text: cleanLabel(ctaBtn.innerText || ctaBtn.getAttribute('aria-label') || '').slice(0, 50) });
+        await sleep(100);
         await humanTap(ctaBtn);
         await sleep(2400);
 
@@ -3279,11 +3471,12 @@ export function buildAutoFillExternalCareerScript(options: {
           /apply manually|continue without|apply without|التقديم يدوياً|متابعة بدون/i,
           true
         );
-        if (manualChoice) {
+        if (manualChoice && !hasApplicationUI(pickBestFormContainer())) {
           dbg('external.manual_choice_click');
           await humanTap(manualChoice);
           await sleep(2400);
         }
+        await waitForExternalUI(false);
       }
     }
 
@@ -3308,6 +3501,7 @@ export function buildAutoFillExternalCareerScript(options: {
     }
 
     var totalFilled = 0;
+    var nextTries = new Map();
     var lastUnanswerable = null;
     var pageTitle = normalize(
       (document.querySelector('h1') && document.querySelector('h1').innerText) ||
@@ -3354,10 +3548,7 @@ export function buildAutoFillExternalCareerScript(options: {
 
       lastUnanswerable = null;
       var fields = scanUnansweredFields(container, true);
-      var stepKey = Array.from(container.querySelectorAll('input:not([type=hidden]), select, textarea, button, [role=combobox]'))
-        .filter(isVisible).map(function(node) {
-          return [node.tagName, node.type, node.name || labelForControl(container, node) || node.innerText].join(':');
-        }).join('|').slice(0, 1200);
+      var stepKey = externalFingerprint(container);
       var invalid = deepAll('[aria-invalid="true"], [role="alert"], .field-error', container).filter(isVisible)[0];
       var validation = invalid && (extractFieldErrorText(invalid) || normalize(invalid.innerText) || labelForControl(container, invalid));
       dbg('external.step', { fields: stepKey, path: location.pathname, validation: (validation || '').slice(0, 150) });
@@ -3388,10 +3579,10 @@ export function buildAutoFillExternalCareerScript(options: {
 
       var allowRegSubmit = totalFilled > 0 || fields.length > 0;
       async function findExtSubmitButton(scope) {
-        var b = findExtButton(scope, extSubmitExactRe, true, allowRegSubmit) ||
+        var b = findExtButton(scope, extSubmitExactRe, false, allowRegSubmit) ||
           findExtButton(scope, extSubmitLooseRe, true, allowRegSubmit) ||
-          findExtButton(document, extSubmitLooseRe, true, allowRegSubmit) ||
-          findExtButton(document, extSubmitExactRe, true, allowRegSubmit);
+          findExtButton(document, extSubmitLooseRe, false, allowRegSubmit) ||
+          findExtButton(document, extFinalRe, false, allowRegSubmit);
         if (b) return b;
         var extModal = getOpenEasyApplyModal();
         if (extModal) {
@@ -3407,10 +3598,10 @@ export function buildAutoFillExternalCareerScript(options: {
           try { window.scrollTo(0, document.body.scrollHeight || 9999); } catch (e) {}
           await sleep(180);
         }
-        b = findExtButton(scope, extSubmitExactRe, true, allowRegSubmit) ||
+        b = findExtButton(scope, extSubmitExactRe, false, allowRegSubmit) ||
           findExtButton(scope, extSubmitLooseRe, true, allowRegSubmit) ||
-          findExtButton(document, extSubmitLooseRe, true, allowRegSubmit) ||
-          findExtButton(document, extSubmitExactRe, true, allowRegSubmit);
+          findExtButton(document, extSubmitLooseRe, false, allowRegSubmit) ||
+          findExtButton(document, extFinalRe, false, allowRegSubmit);
         if (b) return b;
         // Wait briefly if Submit button is momentarily disabled right after final input blur
         var allExtBtns = deepAll('button, [role="button"], input[type="submit"]', scope || document);
@@ -3431,16 +3622,21 @@ export function buildAutoFillExternalCareerScript(options: {
         return null;
       }
 
-      var submitBtn = await findExtSubmitButton(container);
-      var nextBtn = findExtButton(container, extNextExactRe, false, false) ||
-        findExtButton(document, extNextExactRe, false, false);
+      var nextBtn = findNext(container);
+      var submitBtn = nextBtn ? null : await findExtSubmitButton(container);
+      if (!submitBtn && !nextBtn) {
+        var rendered = await waitForExternalAction(container, stepKey);
+        if (rendered === 'changed') continue;
+        nextBtn = findNext(container);
+        submitBtn = nextBtn ? null : await findExtSubmitButton(container);
+      }
 
       if (lastUnanswerable && scanUnansweredFields(container, false).length) {
         post({ type: 'JOB_FAILED', reason: lastUnanswerable, externalUrl: location.href,
           questionLabel: appliedRes && appliedRes.failedQuestionLabel, resolvedJobId: RESOLVED_JOB_ID });
         return;
       }
-      // Prioritize final Submit whenever Submit is present (never let a stray Next/Review button skip Submit!)
+      // A form's own navigation wins over sticky Apply links from the job description.
       if (submitBtn) {
         if (DRY_RUN) {
           post({
@@ -3487,7 +3683,7 @@ export function buildAutoFillExternalCareerScript(options: {
               }));
               return;
             }
-            if (hasSuccessConfirmation() || /thank[-_]?you|success|submitted|applied/i.test(location.pathname || '')) {
+            if (hasSuccessConfirmation()) {
               confirmed = true;
               break;
             }
@@ -3497,7 +3693,8 @@ export function buildAutoFillExternalCareerScript(options: {
 
 
           // If a missed required field (e.g. Yes/No radio or combobox) surfaced after clicking Submit, fill it and retry Submit!
-          if (extSubTry < 2 && AI_ENABLED) {
+          // Only explicit validation can justify a second Submit. A slow confirmation cannot.
+          if (extSubTry < 2 && AI_ENABLED && currentValidation(pickBestFormContainer())) {
             var retryReq = scanUnansweredFields(pickBestFormContainer(), false);
             if (retryReq.length > 0) {
               post({ type: 'SCRIPT_PROGRESS', message: 'الوكيل الذكي يكمّل الحقول المتبقية ثم يضغط Submit مرة أخرى...' });
@@ -3549,13 +3746,22 @@ export function buildAutoFillExternalCareerScript(options: {
           return;
         }
         post({ type: 'SCRIPT_PROGRESS', message: 'الانتقال للخطوة التالية في موقع الشركة...' });
-        var beforeFp = normalize((container && container.innerText) || '');
+        var beforeFp = externalFingerprint(container);
         await humanPause(450, 850);
+        if (!nextBtn.isConnected || nextBtn.disabled || nextBtn.getAttribute('aria-disabled') === 'true') continue;
+        var tries = nextTries.get(beforeFp) || 0;
+        if (tries >= 2) {
+          post({ type: 'JOB_FAILED', errorCode: 'STEP_REPEAT', reason: currentValidation(container) ||
+            'لم تتغير خطوة موقع الشركة بعد محاولتين', externalUrl: location.href, resolvedJobId: RESOLVED_JOB_ID });
+          return;
+        }
+        nextTries.set(beforeFp, tries + 1);
+        dbg('external.next', { path: location.pathname, fields: beforeFp });
+        await sleep(100);
         await humanTap(nextBtn);
-        await sleep(1600);
+        var transition = await waitForChange(beforeFp, nextBtn);
         rejectMissingOtp(document);
-        var afterFp = normalize((container && container.innerText) || '');
-        if (afterFp === beforeFp && needsResumeFile) {
+        if (transition !== 'changed' && needsResumeFile) {
           post({
             type: 'JOB_MANUAL_REQUIRED',
             reason: 'عبّأ الوكيل ' + totalFilled + ' حقول — بقي رفع السيرة الذاتية (CV) للمتابعة',
@@ -3567,12 +3773,17 @@ export function buildAutoFillExternalCareerScript(options: {
         continue;
       }
 
+      var block = currentValidation(container);
+      if (block) {
+        post({ type: 'JOB_FAILED', errorCode: 'FORM_VALIDATION', reason: block, externalUrl: location.href, resolvedJobId: RESOLVED_JOB_ID });
+        return;
+      }
       break;
     }
 
     post({
       type: 'JOB_MANUAL_REQUIRED',
-      reason: totalFilled > 0
+      reason: step > 10 ? 'بلغ النموذج الخارجي الحد الأقصى للخطوات' : totalFilled > 0
         ? ('عبّأ الوكيل ' + totalFilled + ' حقول في موقع الشركة — لم يُعثر على زر المتابعة أو الإرسال')
         : 'تم فتح موقع الشركة الخارجي ولم يُرصد نموذج قياسي',
       externalUrl: location.href,
@@ -3589,6 +3800,10 @@ export function buildAutoFillExternalCareerScript(options: {
     });
   } finally {
     clearInterval(heartbeat);
+    // WKWebView can miss pushState/replaceState updates in a single-page form.
+    if (!window.__SAI_ABORT__ && window.__SAI_PAGE__ === externalPage && externalPage.url !== location.href) {
+      rawPost({ type: 'EXTERNAL_ROUTE', runId: RUN_ID, from: externalPage.url, href: location.href });
+    }
   }
 })();
 true;`;
@@ -3600,23 +3815,35 @@ true;`;
  */
 export function buildConfirmSubmittedScript(runId?: string): string {
   return `(function() {
-  var txt = String((document.body && (document.body.innerText || document.body.textContent)) || '').replace(/\\s+/g, ' ').trim().slice(0, 4000);
-  var path = String(location.pathname || '');
-  var confirmed = /thank you for applying|thanks for applying|application (has been )?(received|submitted|sent)|we have received your application|we('ve| have) received your|successfully submitted|your application is complete|you have applied|تم استلام طلبك|تم إرسال طلبك|تم إرسال الطلب|شكراً لتقديمك|تم التقديم بنجاح/i.test(txt)
-    || /thank[-_]?you|success|submitted|applied/i.test(path);
-  var otp = document.querySelector('input[autocomplete="one-time-code"],input[name*="otp" i],input[name*="verificationCode" i]');
-  if (otp && !otp.value && otp.getClientRects().length) {
-    window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'OTP_REQUIRED', runId: ${JSON.stringify(runId || '')}, label: 'OTP' }));
-    return;
+  var id = ${JSON.stringify(runId || '')};
+  var url = location.href;
+  var checkKey = id + '|' + url;
+  if (window.__SAI_CONFIRMING__ === checkKey) return;
+  window.__SAI_CONFIRMING__ = checkKey;
+  var polls = 0;
+  function check() {
+    if (window.__SAI_ABORT__ || location.href !== url || window.__SAI_CONFIRMING__ !== checkKey) return;
+    var txt = String((document.body && (document.body.innerText || document.body.textContent)) || '').replace(/\\s+/g, ' ').trim().slice(0, 4000);
+    var confirmed = /thank you for applying|thanks for applying|application (?:has been |was )?(?:successfully )?(?:received|submitted|sent)|we('ve| have) received your application|you have successfully applied|تم تقديم طلبك بنجاح|تم استلام طلبك|تم إرسال طلبك|تم إرسال الطلب|تم ارسال الطلب|تم ارسال طلبك|شكرا لتقديمك|شكراً لتقديمك|تم التقديم بنجاح/i.test(txt);
+    var otp = document.querySelector('input[autocomplete="one-time-code"],input[name*="otp" i],input[name*="verificationCode" i]');
+    if (otp && !otp.value && otp.getClientRects().length) {
+      window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'OTP_REQUIRED', runId: ${JSON.stringify(runId || '')}, label: 'OTP' }));
+      return;
+    }
+    if (!confirmed && ++polls < 30) {
+      setTimeout(check, 500);
+      return;
+    }
+    window.ReactNativeWebView && window.ReactNativeWebView.postMessage(JSON.stringify({
+      runId: id,
+      type: confirmed ? 'JOB_APPLIED' : 'JOB_MANUAL_REQUIRED',
+      reason: confirmed
+        ? 'تم تأكيد إرسال الطلب بنجاح بعد انتقال الصفحة'
+        : 'انتقلت الصفحة بعد الإرسال — لم يتم تأكيد الإرسال',
+      externalUrl: location.href
+    }));
   }
-  window.ReactNativeWebView && window.ReactNativeWebView.postMessage(JSON.stringify({
-    runId: ${JSON.stringify(runId || '')},
-    type: confirmed ? 'JOB_APPLIED' : 'JOB_MANUAL_REQUIRED',
-    reason: confirmed
-      ? 'تم تأكيد إرسال الطلب بنجاح بعد انتقال الصفحة'
-      : 'انتقلت الصفحة بعد الإرسال — لم يتم تأكيد الإرسال',
-    externalUrl: location.href
-  }));
+  check();
 })();
 true;`;
 }

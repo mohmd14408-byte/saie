@@ -232,7 +232,14 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
       lastLoadedUrlRef.current = url;
       externalPageRef.current(url);
     }
-    if (navigationOnly) return;
+    if (navigationOnly) {
+      // A slow external navigation may already be in progress when LinkedIn's script finishes.
+      // Record the destination before the load ends so processJobItem never re-opens the link.
+      if (externalApplyClickedRef.current && /^https?:\/\//i.test(url) && !isTrustedLinkedInUrl(url)) {
+        lastLoadedUrlRef.current = url;
+      }
+      return;
+    }
     lastLoadedUrlRef.current = url;
     debugLog('webview.loadEnd', url.slice(0, 160));
     const resolver = pendingLoadResolverRef.current;
@@ -327,6 +334,14 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
       }
 
       if (msg.type === 'ACTIVE_FORM_PROBE') return;
+      if (msg.type === 'EXTERNAL_ROUTE') {
+        if (externalPageRef.current && msg.runId === activeRunIdRef.current &&
+            lastLoadedUrlRef.current === msg.from && /^https?:\/\//i.test(msg.href) && !isTrustedLinkedInUrl(msg.href)) {
+          lastLoadedUrlRef.current = msg.href;
+          externalPageRef.current(msg.href);
+        }
+        return;
+      }
 
       lastHeartbeatRef.current = Date.now();
       if (msg.type === 'SCRIPT_HEARTBEAT') return;
@@ -652,20 +667,33 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         }, 1000);
 
         pendingMsgResolverRef.current = finish;
+        let validation = '';
         progressRef.current = (step, data) => {
-          if (!['external.step', 'form.step', 'field.accepted'].includes(step)) return;
-          const details = data as { fields?: string; path?: string; validation?: string } | undefined;
-          const key = step + JSON.stringify(step === 'external.step'
-            ? [details?.path, details?.fields] : data);
-          if (step === 'external.step') {
-            const count = (attempts.get(key) || 0) + 1;
-            attempts.set(key, count);
+          const info = data as { fields?: string; path?: string; validation?: string; message?: string; text?: string } | undefined;
+          if (step === 'external.start') {
+            // The previous document no longer owns any pending AI request.
+            agentWaitRef.current = null;
+            return;
+          }
+          if (step === 'external.validation') {
+            validation = info?.message?.slice(0, 160) || '';
+            return;
+          }
+          if (step === 'external.next' || step === 'external.cta_click') {
+            // Re-rendering or waiting for a button is not a second attempt.
+            const action = JSON.stringify([step, info?.path, info?.fields || info?.text]);
+            const count = (attempts.get(action) || 0) + 1;
+            attempts.set(action, count);
             if (count > 2) {
               finish({ type: 'JOB_FAILED', errorCode: 'STEP_REPEAT',
-                reason: details?.validation || 'لم تتغير خطوة موقع الشركة بعد محاولتين', externalUrl: lastLoadedUrlRef.current });
-              return;
+                reason: validation || 'لم تتغير خطوة موقع الشركة بعد محاولتين', externalUrl: lastLoadedUrlRef.current });
             }
+            return;
           }
+          if (!['external.step', 'form.step', 'field.accepted'].includes(step)) return;
+          const key = step + JSON.stringify(step === 'external.step'
+            ? [info?.path, info?.fields] : data);
+          if (step === 'external.step') validation = info?.validation || '';
           if (!seen.has(key)) {
             seen.add(key);
             lastProgress = Date.now();
@@ -676,14 +704,20 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
           catch (e) { finish({ type: 'JOB_FAILED', reason: String(e), errorCode: 'INJECT' }); }
         };
         if (!externalUrl) { inject(script); return; }
+        let scheduledUrl = '';
         const schedule = (url: string) => {
+          if (finished || (timer !== undefined && scheduledUrl === url)) return;
           if (timer !== undefined) clearTimeout(timer);
+          timer = undefined;
           if (isTrustedLinkedInUrl(url) || !/^https?:\/\//i.test(url)) return;
+          scheduledUrl = url;
           timer = setTimeout(() => {
+            timer = undefined;
             if (finished || abortFlagRef.current || activeRunIdRef.current !== runId) return;
             // Never repeat Submit after a redirect with an unknown outcome.
             const source = submitClickedRef.current ? buildConfirmSubmittedScript(runId || undefined) : script;
-            inject(`if (location.href === new URL(${JSON.stringify(url)}).href) { ${source} } true;`);
+            inject(`if (location.href === new URL(${JSON.stringify(url)}).href &&
+              document.readyState !== 'loading') { ${source} } true;`);
           }, 1200);
         };
         externalPageRef.current = schedule;

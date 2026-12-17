@@ -149,60 +149,120 @@ function parseGroqAnswers(content: string, fields: FormQuestionField[]): FormQue
   return validateBatch(JSON.parse(content)?.answers, fields);
 }
 
+type GroqReply =
+  | { kind: 'answers'; answers: FormQuestionAnswer[] }
+  | { kind: 'invalid'; message: string }
+  | { kind: 'error'; message: string; status?: number };
+
+async function requestGroqModel(
+  model: typeof GROQ_MODELS[number],
+  key: string,
+  payload: string,
+  fields: FormQuestionField[]
+): Promise<GroqReply> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 20000);
+  try {
+    const response = await fetch(GROQ_ENDPOINT, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify({
+        model, reasoning_effort: 'low', temperature: 0, response_format: { type: 'json_object' },
+        messages: [
+          { role: 'system', content: GROQ_INSTRUCTIONS },
+          { role: 'user', content: payload },
+        ],
+      }),
+    });
+    if (!response.ok) {
+      const status = response.status;
+      debugLog('agent', 'Groq HTTP', { model, status });
+      const message = status === 401 ? 'رفض Groq المصادقة (401). تأكد من مفتاح API.' :
+        status === 403 ? 'رفض Groq الوصول (403). تحقق من صلاحيات الحساب والنموذج.' :
+        status === 429 ? 'بلغت حد طلبات Groq (429). جرّب لاحقاً.' :
+        'تعذر تنفيذ طلب Groq (HTTP ' + status + ').';
+      return { kind: 'error', status, message };
+    }
+    try {
+      const data = await response.json();
+      const answers = parseGroqAnswers(data?.choices?.[0]?.message?.content, fields);
+      return { kind: 'answers', answers };
+    } catch {
+      if (controller.signal.aborted) return { kind: 'error', message: 'انتهت مهلة استجابة Groq.' };
+      debugLog('agent', 'Groq invalid answer format', { model });
+      return { kind: 'invalid', message: 'وصل رد من Groq، لكن تنسيق الإجابات غير صالح.' };
+    }
+  } catch {
+    debugLog('agent', 'Groq failed', { model, timeout: controller.signal.aborted });
+    return { kind: 'error', message: controller.signal.aborted
+      ? 'انتهت مهلة استجابة Groq.' : 'تعذر الوصول إلى Groq. تحقق من الاتصال بالإنترنت.' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function requestGroq(key: string, payload: string, fields: FormQuestionField[]) {
   let failure = 'تعذر الاتصال بـ Groq';
   for (const model of GROQ_MODELS) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 20000);
-    try {
-      const response = await fetch(GROQ_ENDPOINT, {
-        method: 'POST',
-        headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify({
-          model, reasoning_effort: 'low', temperature: 0, response_format: { type: 'json_object' },
-          messages: [
-            { role: 'system', content: GROQ_INSTRUCTIONS },
-            { role: 'user', content: payload },
-          ],
-        }),
-      });
-      if (!response.ok) {
-        failure = 'Groq HTTP ' + response.status;
-        debugLog('agent', 'Groq HTTP', { model, status: response.status });
-        continue;
-      }
-      const data = await response.json();
-      const answers = parseGroqAnswers(data?.choices?.[0]?.message?.content, fields);
-      return { model, answers };
-    } catch {
-      failure = controller.signal.aborted ? 'انتهت مهلة Groq' : 'تعذر الاتصال بـ Groq أو قراءة إجاباته';
-      debugLog('agent', 'Groq failed', { model, timeout: controller.signal.aborted });
-    } finally {
-      clearTimeout(timer);
-    }
+    const reply = await requestGroqModel(model, key, payload, fields);
+    if (reply.kind === 'answers') return { model, answers: reply.answers };
+    failure = reply.message;
   }
   throw new Error(failure);
+}
+
+type AgentTestResult = {
+  ok: boolean;
+  endpoint: string;
+  message: string;
+  warning?: boolean;
+};
+
+// Run the actual form protocol on a fictional profile. Never send the saved CV or key as prompt data.
+async function testGroqConnection(key: string): Promise<AgentTestResult> {
+  const endpoint = GROQ_ENDPOINT;
+  const fields: FormQuestionField[] = [{
+    id: 'sample_years', kind: 'number', required: true,
+    label: 'Total years of work experience (number only)',
+  }];
+  const payload = JSON.stringify({
+    cvSummary: 'The example candidate has exactly 3 years of total work experience.',
+    userAnswers: { yearsOfExperience: '3' },
+    fields,
+  });
+  let warning = '';
+  let failure = 'تعذر الوصول إلى Groq.';
+  for (const model of GROQ_MODELS) {
+    const reply = await requestGroqModel(model, key, payload, fields);
+    if (reply.kind === 'error') {
+      failure = reply.message;
+      if (reply.status === 401) break;
+      continue;
+    }
+    if (reply.kind === 'invalid') {
+      if (!warning) warning = reply.message;
+      continue;
+    }
+    const answer = reply.answers[0];
+    if (answer?.canAnswer && Number(answer.value) === 3) {
+      return { ok: true, endpoint, message: 'نجح الاتصال بـ Groq واختبار الإجابة عبر ' + model };
+    }
+    warning = answer?.canAnswer
+      ? 'نجح الاتصال بـ Groq، لكن إجابة النموذج لم تطابق المثال التجريبي.'
+      : 'نجح الاتصال بـ Groq، لكن النموذج لم يُرجع إجابة صالحة للمثال التجريبي.';
+  }
+  // Preserve evidence of a successful HTTP response even if the other model timed out.
+  return warning ? { ok: false, warning: true, endpoint, message: warning }
+    : { ok: false, endpoint, message: failure };
 }
 
 export async function testAiAgentConnection(
   customUrl?: string,
   groqApiKey?: string
-): Promise<{ ok: boolean; endpoint: string; message: string }> {
+): Promise<AgentTestResult> {
   const key = groqApiKey?.trim();
-  if (key) {
-    const fields: FormQuestionField[] = [{ id: 'test', kind: 'text', label: 'First name', required: true }];
-    try {
-      const payload = JSON.stringify({ userAnswers: { firstName: 'Test' }, fields });
-      const { model, answers } = await requestGroq(key, payload, fields);
-      if (!answers[0]?.canAnswer || answers[0].value.trim().toLowerCase() !== 'test') {
-        return { ok: false, endpoint: GROQ_ENDPOINT, message: 'استجاب Groq لكن إجابة الاختبار لم تكن صحيحة' };
-      }
-      return { ok: true, endpoint: GROQ_ENDPOINT, message: 'تم الاتصال بـ Groq بنجاح عبر ' + model };
-    } catch (error) {
-      return { ok: false, endpoint: GROQ_ENDPOINT, message: error instanceof Error ? error.message : 'تعذر اختبار Groq' };
-    }
-  }
+  if (key) return testGroqConnection(key);
   const endpoint = getAiAgentEndpoint(
     customUrl !== undefined ? { aiAgentUrl: customUrl } : undefined
   );
