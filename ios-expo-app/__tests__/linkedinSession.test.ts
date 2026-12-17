@@ -756,4 +756,118 @@ describe('captcha detection, human-like tap, and field scanning', () => {
       )
     ).toEqual({ id: 'yn4', canAnswer: true, value: 'No' });
   });
+
+  it('includes Quick Apply main-header support, radio question extraction, Greenhouse OTP multi-div detection, and registration Submit retries', () => {
+    const processJs = buildProcessCurrentJobScript({
+      runId: 'run_v2_audit',
+      dryRun: false,
+      aiFormAgentEnabled: true,
+      includeExternalJobs: true,
+      excludedKeywords: [],
+    });
+    const extJs = buildAutoFillExternalCareerScript({
+      runId: 'ext_v2_audit',
+      dryRun: false,
+      aiFormAgentEnabled: true,
+      knownTitle: 'HR Specialist',
+      knownCompany: 'Tamara',
+    });
+
+    expect(() => new Function(processJs)).not.toThrow();
+    expect(() => new Function(extJs)).not.toThrow();
+
+    // Quick Apply / Easy Apply not blocked by main [data-job-id] or toolbar
+    expect(processJs).toContain('function isInsideJobListCard');
+    expect(processJs).toContain('button.jobs-apply-button');
+    expect(processJs).toContain('التقديم السريع');
+    expect(processJs).toContain('التقديم الفوري');
+
+    // Radio circle question extraction, unnamed groups, shadow DOM getRootNode, and React setter
+    expect(processJs).toContain('function extractRadioGroupQuestion');
+    expect(processJs).toContain('data-sai-aria-radio-group');
+    expect(processJs).toContain('el.getRootNode');
+    expect(processJs).toContain("getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'checked')");
+
+    // Greenhouse React-Select async combobox polling + OTP/OTA multi-div + Verify button
+    expect(processJs).toContain('select__control');
+    expect(processJs).toContain('security[-_]?input');
+    expect(processJs).toContain('ota');
+    expect(processJs).toContain('await humanTap(firstBox)');
+    expect(processJs).toContain('otp.verify_click');
+
+    // Guaranteed final Submit (including Registration submit + 3 retries)
+    expect(processJs).toContain('async function findEasySubmitButton');
+    expect(processJs).toContain('submit registration');
+    expect(processJs).toContain('تأكيد التسجيل');
+    expect(processJs).toContain('submitTry <= 3');
+    expect(extJs).toContain('async function findExtSubmitButton');
+    expect(extJs).toContain('allowRegSubmit');
+    expect(extJs).toContain('extSubTry <= 3');
+  });
+
+  it('handles Arabic hamza normalization, last job title, CIPD, and truthful CV fallback for Yes/No, years, and open-ended experience prompts', () => {
+    expect(
+      resolveKnownProfileField(
+        { id: 'jt1', kind: 'text', label: 'Most recent job title', required: true },
+        DEFAULT_SETTINGS
+      )
+    ).toEqual({ id: 'jt1', canAnswer: true, value: 'HR Assistant' });
+
+    expect(
+      resolveKnownProfileField(
+        { id: 'cipd1', kind: 'text', label: 'Professional Certifications (CIPD)', required: false },
+        DEFAULT_SETTINGS
+      )?.value
+    ).toContain('CIPD Level 3');
+
+    // Arabic without hamza still matches cleanly
+    expect(
+      resolveKnownProfileField(
+        { id: 'ar1', kind: 'text', label: 'البريد الالكتروني', required: true },
+        { ...DEFAULT_SETTINGS, email: 'mohmd16666@gmail.com' }
+      )
+    ).toEqual({ id: 'ar1', canAnswer: true, value: 'mohmd16666@gmail.com' });
+
+    // Offline CV fallback answers CV-supported Yes/No, skill years, and open-ended experience prompts truthfully
+    expect(
+      resolveOfflineCvFallback(
+        { id: 'off1', kind: 'radio', label: 'هل لديك خبرة في التوظيف واكسل؟', required: true, options: ['نعم', 'لا'] },
+        'HR Specialist',
+        'Company'
+      )
+    ).toEqual({ id: 'off1', canAnswer: true, value: 'نعم' });
+
+    expect(
+      resolveOfflineCvFallback(
+        { id: 'off2', kind: 'number', label: 'How many years of HR experience do you have?', required: true },
+        'HR Specialist',
+        'Company'
+      )
+    ).toEqual({ id: 'off2', canAnswer: true, value: '1' });
+
+    expect(
+      resolveOfflineCvFallback(
+        { id: 'off3', kind: 'number', label: 'How many years of SAP experience do you have?', required: true },
+        'HR Specialist',
+        'Company'
+      )
+    ).toEqual({ id: 'off3', canAnswer: true, value: '0' });
+
+    const expText = resolveOfflineCvFallback(
+      { id: 'off4', kind: 'textarea', label: 'Describe your relevant HR experience and achievements', required: true },
+      'HR Coordinator',
+      'Tamara'
+    );
+    expect(expText?.canAnswer).toBe(true);
+    expect(expText?.value).toContain('Amar Food Company');
+
+    // Still refuses sensitive IDs and current salary even in offline fallback
+    expect(
+      resolveOfflineCvFallback(
+        { id: 'off5', kind: 'number', label: 'What is your current salary?', required: true },
+        'HR Coordinator',
+        'Tamara'
+      )
+    ).toBeNull();
+  });
 });

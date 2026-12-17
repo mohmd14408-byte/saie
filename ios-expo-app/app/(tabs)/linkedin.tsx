@@ -416,6 +416,7 @@ export default function LinkedInScreen() {
           incognito={false}
           setSupportMultipleWindows={false}
           allowsBackForwardNavigationGestures={true}
+          keyboardDisplayRequiresUserAction={false}
           startInLoadingState={true}
           onNavigationStateChange={handleNavigationChange}
           onOpenWindow={(syntheticEvent) => {

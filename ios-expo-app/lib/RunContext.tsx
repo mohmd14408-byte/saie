@@ -306,11 +306,13 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
       }
 
       if (msg.type === 'NATIVE_TAP_REQUEST') {
+        lastHeartbeatRef.current = Date.now();
         const tapPromise = driverRef.current?.nativeTap
           ? driverRef.current.nativeTap(msg.x, msg.y)
           : Promise.resolve(false);
         tapPromise
           .then((ok) => {
+            lastHeartbeatRef.current = Date.now();
             driverRef.current?.inject(
               `window.__SAI_RESOLVE_NATIVE_TAP__ && window.__SAI_RESOLVE_NATIVE_TAP__(${JSON.stringify(
                 msg.requestId
@@ -318,6 +320,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
             );
           })
           .catch(() => {
+            lastHeartbeatRef.current = Date.now();
             driverRef.current?.inject(
               `window.__SAI_RESOLVE_NATIVE_TAP__ && window.__SAI_RESOLVE_NATIVE_TAP__(${JSON.stringify(
                 msg.requestId
@@ -468,7 +471,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const runInjectedScript = useCallback(
-    (script: string, idleMs = 90000, runId: string | null = null) => {
+    (script: string, idleMs = 150000, runId: string | null = null) => {
       return new Promise<ScriptBridgeMessage>((resolve) => {
         const driver = driverRef.current;
         if (!driver) {
@@ -504,7 +507,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
           const silent = Date.now() - lastHeartbeatRef.current;
           if (abortFlagRef.current) {
             finish({ type: 'JOB_SKIPPED', reason: 'تم إيقاف الدفعة' });
-          } else if (externalApplyClickedRef.current && silent > 5000) {
+          } else if (externalApplyClickedRef.current && silent > 6000) {
             // Clicking external Apply triggered a redirect away from LinkedIn — hand off cleanly
             const extInfo = externalApplyClickedRef.current;
             const currentUrl = lastLoadedUrlRef.current;
@@ -525,14 +528,14 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
             lastHeartbeatRef.current = Date.now();
             debugLog('run', 'post-submit navigation -> checking confirmation page');
             driverRef.current?.inject(buildConfirmSubmittedScript());
-          } else if (runId && silent > 25000 && resumes < 2 && !submitClickedRef.current) {
-            // Heartbeat truly lost for 25s: a full page load destroyed the script (e.g. Easy Apply opened /apply/)
+          } else if (runId && silent > 45000 && resumes < 2 && !submitClickedRef.current) {
+            // Heartbeat truly lost for 45s: a full page load destroyed the script (e.g. Easy Apply opened /apply/)
             resumes += 1;
             lastHeartbeatRef.current = Date.now();
             debugLog('run', 'script lost, re-inject', { attempt: resumes });
             driverRef.current?.inject(`window.__SAI_RUN__ = null; true;`);
             driverRef.current?.inject(script);
-          } else if (silent > idleMs || Date.now() - startedAt > 360000) {
+          } else if (silent > idleMs || Date.now() - startedAt > 600000) {
             debugLog('run', 'TIMEOUT', { silent });
             driverRef.current?.inject('window.__SAI_ABORT__ = true; true;');
             finish({ type: 'JOB_FAILED', reason: 'انتهى وقت انتظار استجابة الصفحة' });
@@ -597,7 +600,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
 
     setTimeout(() => {
       setIsFillingManualForm(false);
-    }, 30000);
+    }, 60000);
   }, [isFillingManualForm]);
 
   const processJobItem = useCallback(
@@ -638,7 +641,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         knownCompany: job.company,
       });
 
-      const outcome = await runInjectedScript(script, 90000, runId);
+      const outcome = await runInjectedScript(script, 150000, runId);
       if (abortFlagRef.current) {
         return { type: 'JOB_SKIPPED', reason: 'تم إيقاف الدفعة' };
       }
@@ -702,7 +705,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
           knownCompany: job.company,
           resolvedJobId: outcome.resolvedJobId || job.jobExternalId,
         });
-        return runInjectedScript(extScript, 90000, extRunId);
+        return runInjectedScript(extScript, 150000, extRunId);
       }
 
       return outcome;

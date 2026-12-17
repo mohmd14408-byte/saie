@@ -504,25 +504,38 @@ const SHARED_FORM_DOM_HELPERS = `
   async function applyComboboxAnswer(el, value) {
     if (!el || !value) return false;
     try {
+      post({ type: 'SCRIPT_HEARTBEAT' });
       try { el.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) {}
       await sleep(120 + Math.random() * 80);
+      // React-Select v5 (Greenhouse Country / Location) often requires clicking .select__control wrapper to open the menu
+      var selectShell = el.closest && el.closest('.select__control, [class*="select__control" i], [class*="select-shell" i]');
+      if (selectShell && selectShell !== el && isVisible(selectShell)) {
+        try { selectShell.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true })); } catch (e) {}
+        try { selectShell.click(); } catch (e) {}
+        await sleep(120);
+      }
       try { el.focus({ preventScroll: true }); } catch (e) { try { el.focus(); } catch (e2) {} }
-      await sleep(120 + Math.random() * 80);
-      try { el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); } catch (e) {}
+      await sleep(100 + Math.random() * 60);
+      try { el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true })); } catch (e) {}
       el.click();
-      await sleep(250 + Math.random() * 180);
+      await sleep(250 + Math.random() * 140);
 
-      var optionSel = '[role="option"], [role="menuitem"], .select__option, [class*="option" i][id*="option" i], [class*="listbox" i] li, li[data-value], [data-option-index]';
+      var optionSel = '[role="option"], [role="menuitem"], .select__option, [class*="select__option" i], [class*="option" i][id*="option" i], [class*="listbox" i] li, li[data-value], [data-option-index]';
       var normalized = String(value).trim().toLowerCase();
       var primaryToken = normalized.split(/[,،(]/)[0].trim();
 
-      function findMatchingOption() {
+      function getVisibleOptions() {
         var listId = el.getAttribute('aria-controls') || el.getAttribute('aria-owns');
         var listEl = listId ? document.getElementById(listId) : null;
         var options = Array.prototype.slice.call((listEl || document).querySelectorAll(optionSel)).filter(isVisible);
         if (options.length === 0) {
           options = deepAll(optionSel, listEl || document).filter(isVisible);
         }
+        return options;
+      }
+
+      function findMatchingOption() {
+        var options = getVisibleOptions();
         var match = options.find(function(o) { return normalize(o.textContent || '').toLowerCase() === normalized; });
         if (!match) match = options.find(function(o) { return normalize(o.textContent || '').toLowerCase().indexOf(normalized) !== -1; });
         if (!match && primaryToken.length >= 3) {
@@ -537,7 +550,7 @@ const SHARED_FORM_DOM_HELPERS = `
 
       var target = findMatchingOption();
 
-      // React-Select & Greenhouse async autocomplete (Country, Location/City) do NOT render options until typed WITHOUT blur!
+      // React-Select & Greenhouse async autocomplete (Country, Location/City) do NOT render options until typed WITHOUT blur — poll up to 2000ms for async geocoder!
       if (!target) {
         var typeInput = el.tagName === 'INPUT' ? el : (el.querySelector && el.querySelector('input'));
         if (typeInput && isVisible(typeInput)) {
@@ -546,8 +559,18 @@ const SHARED_FORM_DOM_HELPERS = `
           setNativeInputValue(typeInput, queryText);
           try { typeInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true })); } catch (e) {}
           try { typeInput.dispatchEvent(new KeyboardEvent('keyup', { key: 'a', bubbles: true })); } catch (e) {}
-          await sleep(650 + Math.random() * 200);
-          target = findMatchingOption();
+          for (var poll = 0; poll < 8; poll++) {
+            await sleep(250);
+            target = findMatchingOption();
+            if (target) break;
+          }
+          // If async menu opened with at least one matching-prefix option, try ArrowDown+Enter fallback
+          if (!target) {
+            var visOpts = getVisibleOptions();
+            if (visOpts.length > 0 && primaryToken.length >= 3 && normalize(visOpts[0].textContent || '').toLowerCase().indexOf(primaryToken) !== -1) {
+              target = visOpts[0];
+            }
+          }
         }
       }
 
@@ -561,6 +584,7 @@ const SHARED_FORM_DOM_HELPERS = `
         await sleep(80 + Math.random() * 60);
         // React-Select listens to mousedown on options before click
         try { target.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true })); } catch (e) {}
+        try { target.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true })); } catch (e) {}
         target.click();
         await sleep(160 + Math.random() * 100);
       } catch (e) {
@@ -596,21 +620,35 @@ const SHARED_FORM_DOM_HELPERS = `
       if (combined.length) return combined.join(' ').slice(0, 260);
     }
 
-    // 3. label[for="..."]
+    // 3. label[for="..."] (Shadow DOM safe via el.getRootNode())
     if (el.id) {
       try {
         var escapedId = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(el.id) : el.id.replace(/"/g, '\\\\"');
-        var lbl = (container && container.querySelector ? container.querySelector('label[for="' + escapedId + '"]') : null) ||
+        var elRoot = el.getRootNode ? el.getRootNode() : document;
+        var lbl = (elRoot && elRoot.querySelector ? elRoot.querySelector('label[for="' + escapedId + '"]') : null) ||
+          (container && container.querySelector ? container.querySelector('label[for="' + escapedId + '"]') : null) ||
           document.querySelector('label[for="' + escapedId + '"]');
-        if (lbl && lbl.textContent && lbl.textContent.trim()) return lbl.textContent.trim().slice(0, 260);
+        if (lbl && lbl.textContent && lbl.textContent.trim()) return normalize(lbl.textContent).slice(0, 260);
       } catch (e) {}
     }
 
-    // 4. Parent <label>
+    // 4. Parent <label> or sibling <label> (very common for LinkedIn radio circles)
     var parentLabel = el.closest ? el.closest('label') : null;
     if (parentLabel && parentLabel.textContent) {
-      var pTxt = parentLabel.textContent.trim();
+      var pTxt = normalize(parentLabel.textContent);
       if (pTxt.length > 0 && pTxt.length < 200) return pTxt;
+    }
+    if (el.type === 'radio' || el.type === 'checkbox') {
+      var nextSib = el.nextElementSibling;
+      if (nextSib && (nextSib.tagName === 'LABEL' || nextSib.tagName === 'SPAN')) {
+        var nsTxt = normalize(nextSib.innerText || nextSib.textContent || '');
+        if (nsTxt.length > 0 && nsTxt.length < 120) return nsTxt;
+      }
+      var optWrap = el.closest && el.closest('[data-test-text-selectable-option], .fb-text-selectable__option');
+      if (optWrap) {
+        var owTxt = normalize(optWrap.innerText || optWrap.textContent || '');
+        if (owTxt.length > 0 && owTxt.length < 120) return owTxt;
+      }
     }
 
     // 5. placeholder
@@ -626,9 +664,9 @@ const SHARED_FORM_DOM_HELPERS = `
     if (groupContainer) {
       var legend = groupContainer.querySelector('label, legend, .label, [class*="label" i], [class*="question" i]');
       if (legend && legend !== el && legend.textContent && legend.textContent.trim()) {
-        return legend.textContent.trim().slice(0, 150);
+        return normalize(legend.textContent).slice(0, 150);
       }
-      var cTxt = (groupContainer.textContent || '').trim().slice(0, 150);
+      var cTxt = normalize(groupContainer.textContent || '').slice(0, 150);
       if (cTxt) return cTxt;
     }
 
@@ -636,7 +674,7 @@ const SHARED_FORM_DOM_HELPERS = `
     var prev = el.previousElementSibling;
     while (prev) {
       if (prev.tagName === 'LABEL' || (prev.classList && prev.classList.contains('label'))) {
-        var prevTxt = (prev.textContent || '').trim();
+        var prevTxt = normalize(prev.textContent || '');
         if (prevTxt) return prevTxt.slice(0, 150);
       }
       prev = prev.previousElementSibling;
@@ -736,16 +774,28 @@ const SHARED_FORM_DOM_HELPERS = `
       (el.id || '') + ' ' +
       (el.getAttribute('aria-label') || '')
     ).toLowerCase();
-    if (/postal|zip|country\\s*code|phone\\s*code|dial\\s*code|area\\s*code|promo|coupon|referral/i.test(check)) {
+    if (/postal|zip|country\\s*code|phone\\s*code|dial\\s*code|area\\s*code|promo|coupon|referral|salary|experience/i.test(check)) {
       return false;
     }
-    if (/verification\\s*code|security\\s*code|confirmation\\s*code|one[- ]?time|passcode|\\botp\\b|enter.*code|sent.*code|email\\s*code|sms\\s*code|رمز\\s*التحقق|كود\\s*التحقق|رمز\\s*الأمان|رمز\\s*الامان|رمز\\s*التفعيل|أدخل\\s*الرمز|ادخل\\s*الرمز|كود\\s*التأكيد/i.test(check)) {
+    if (/verification\\s*code|security\\s*code|confirmation\\s*code|one[- ]?time|passcode|\\botp\\b|\\bota\\b|\\b2fa\\b|enter.*code|sent.*code|email\\s*code|sms\\s*code|security[-_]?input|رمز\\s*التحقق|كود\\s*التحقق|رمز\\s*الأمان|رمز\\s*الامان|رمز\\s*التفعيل|أدخل\\s*الرمز|ادخل\\s*الرمز|كود\\s*التأكيد|الرمز\\s*المرسل/i.test(check)) {
       return true;
     }
-    var wrap = el.closest && el.closest('div, section, form, fieldset');
-    if (wrap && el.maxLength === 1 && wrap.querySelectorAll('input[maxlength="1"]').length >= 4) {
-      var wrapTxt = normalize(wrap.innerText || '').toLowerCase().slice(0, 300);
-      if (/code|otp|verify|verification|security|رمز|كود|تحقق/.test(wrapTxt)) return true;
+    // Check enclosing form/dialog/section (NOT immediate <div>, because Greenhouse wraps each 1-char OTP box in its own <div>!)
+    var blockWrap = (el.closest && el.closest('form, [role="dialog"], section, fieldset, main')) || document.body;
+    if (blockWrap && el.maxLength === 1) {
+      var singleBoxes = blockWrap.querySelectorAll('input[maxlength="1"]');
+      if (singleBoxes.length >= 4 && singleBoxes.length <= 10) {
+        var wrapTxt = normalize(blockWrap.innerText || '').toLowerCase().slice(0, 700);
+        if (/code|otp|ota|verify|verification|security|confirm|email|sms|رمز|كود|تحقق|ارسلنا|أرسلنا/.test(wrapTxt)) return true;
+      }
+    }
+    // Single-box unnamed/numeric code input right below "Enter the verification/security code sent to..."
+    var nearWrap = el.closest && el.closest('fieldset, .field, .form-group, [role="dialog"], section, form');
+    if (nearWrap && (el.maxLength >= 4 && el.maxLength <= 10 || el.getAttribute('inputmode') === 'numeric')) {
+      var nearTxt = normalize(nearWrap.innerText || '').toLowerCase().slice(0, 400);
+      if (/sent.*code|enter.*verification|enter.*security\\s*code|one[- ]?time\\s*code|رمز\\s*التحقق|تم\\s*إرسال\\s*رمز|ارسلنا\\s*لك\\s*رمز|أرسلنا\\s*لك\\s*رمز/.test(nearTxt)) {
+        return true;
+      }
     }
     return false;
   }
@@ -781,18 +831,21 @@ const SHARED_FORM_DOM_HELPERS = `
       firstBox.scrollIntoView({ behavior: 'smooth', block: 'center' });
       firstBox.style.outline = '3px solid #f59e0b';
       firstBox.style.boxShadow = '0 0 0 6px rgba(245,158,11,0.25)';
-      firstBox.focus();
-      firstBox.click();
     } catch (e) {}
+    // Real native TouchSynth tap + focus raises the iOS keyboard and QuickType SMS/Mail AutoFill code bar automatically
+    try { await humanTap(firstBox); } catch (e) {}
+    try { firstBox.focus(); } catch (e) {}
+
     post({ type: 'OTP_REQUIRED', label: otpLabel.slice(0, 80) });
     post({
       type: 'SCRIPT_PROGRESS',
-      message: 'مطلوب رمز التحقق (OTP) — اضغط الكود الظاهر على الكيبورد الآن وسيكمل سعي التقديم تلقائياً...'
+      message: 'مطلوب رمز التحقق (OTP) — اضغط الكود الظاهر على الكيبورد الآن وسيكمل سعي التقديم والضغط على إرسال تلقائياً...'
     });
 
     var filled = false;
-    for (var tick = 0; tick < 240; tick++) {
+    for (var tick = 0; tick < 360; tick++) {
       await sleep(500);
+      if (tick % 8 === 0) post({ type: 'SCRIPT_HEARTBEAT' });
       var remaining = findEmptyOtpInputs(scope);
       if (remaining.length === 0) {
         filled = true;
@@ -808,8 +861,24 @@ const SHARED_FORM_DOM_HELPERS = `
     if (filled) {
       dbg('otp.filled', { boxes: otpBoxes.length });
       post({ type: 'OTP_FILLED' });
-      post({ type: 'SCRIPT_PROGRESS', message: 'تم استلام رمز التحقق — جاري إكمال التقديم والضغط على إرسال...' });
-      await sleep(900);
+      post({ type: 'SCRIPT_PROGRESS', message: 'تم استلام رمز التحقق — جاري تأكيد الرمز وإكمال التقديم...' });
+      await sleep(700);
+      // If a dedicated Verify / Confirm Code button sits next to the OTP field, press it automatically
+      try {
+        var verifyScope = (firstBox.closest && firstBox.closest('form, [role="dialog"], section')) || scope || document;
+        var verifyBtns = deepAll('button, [role="button"], input[type="submit"]', verifyScope);
+        for (var vb = 0; vb < verifyBtns.length; vb++) {
+          var vEl = verifyBtns[vb];
+          if (!isVisible(vEl) || vEl.disabled || vEl.getAttribute('aria-disabled') === 'true') continue;
+          var vTxt = cleanLabel(vEl.innerText || vEl.textContent || vEl.value || vEl.getAttribute('aria-label') || '');
+          if (/^(verify|verify code|confirm code|validate|تحقق|تأكيد الرمز|تاكيد الرمز|تأكيد الكود|تاكيد الكود)$/i.test(vTxt)) {
+            dbg('otp.verify_click', { text: vTxt });
+            await humanTap(vEl);
+            await sleep(1000);
+            break;
+          }
+        }
+      } catch (e) {}
     }
     return filled;
   }
@@ -957,8 +1026,89 @@ const SHARED_FORM_DOM_HELPERS = `
       });
     }
 
+    function getAssociatedRadioLabel(rEl, containerScope) {
+      if (!rEl) return null;
+      if (rEl.id) {
+        try {
+          var esc = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(rEl.id) : rEl.id.replace(/"/g, '\\\\"');
+          var rRoot = rEl.getRootNode ? rEl.getRootNode() : document;
+          var found = (rRoot && rRoot.querySelector ? rRoot.querySelector('label[for="' + esc + '"]') : null) ||
+            (containerScope && containerScope.querySelector ? containerScope.querySelector('label[for="' + esc + '"]') : null) ||
+            document.querySelector('label[for="' + esc + '"]');
+          if (found) return found;
+        } catch (e) {}
+      }
+      return (rEl.closest && rEl.closest('label')) || null;
+    }
+
+    function extractRadioGroupQuestion(grp, radios, optionTexts) {
+      var optLowers = (optionTexts || []).map(function(o) { return normalize(o).toLowerCase(); });
+      function isOptionNoise(txt) {
+        var t = normalize(txt).replace(/[*]+/g, '').trim();
+        if (t.length < 4) return true;
+        if (/^(required|optional|مطلوب|اختياري|yes|no|نعم|لا)$/i.test(t)) return true;
+        if (optLowers.some(function(o) { return o && o === t.toLowerCase(); })) return true;
+        return false;
+      }
+      function dedupeText(raw) {
+        var t = normalize(raw);
+        var half = Math.floor(t.length / 2);
+        if (t.length >= 12 && t.slice(0, half).trim() === t.slice(half).trim()) {
+          return t.slice(0, half).trim();
+        }
+        return t;
+      }
+      // 1. <legend> inside fieldset (LinkedIn Easy Apply places the real question inside <legend>)
+      var legendEl = grp.querySelector('legend');
+      if (legendEl) {
+        var ariaHiddenSpan = legendEl.querySelector('[aria-hidden="true"]');
+        var legTxt = dedupeText((ariaHiddenSpan && ariaHiddenSpan.innerText) || legendEl.innerText || legendEl.textContent || '');
+        if (!isOptionNoise(legTxt)) return legTxt.slice(0, 260);
+      }
+      // 2. aria-labelledby / aria-label on the group
+      var grpLabelledBy = grp.getAttribute && grp.getAttribute('aria-labelledby');
+      if (grpLabelledBy) {
+        var gRoot = grp.getRootNode ? grp.getRootNode() : document;
+        var gParts = grpLabelledBy.split(/\\s+/);
+        var gCombined = [];
+        for (var gp = 0; gp < gParts.length; gp++) {
+          var gRef = (gRoot && gRoot.getElementById ? gRoot.getElementById(gParts[gp]) : null) || document.getElementById(gParts[gp]);
+          if (gRef && gRef.textContent) gCombined.push(normalize(gRef.textContent));
+        }
+        var gLbTxt = dedupeText(gCombined.join(' '));
+        if (!isOptionNoise(gLbTxt)) return gLbTxt.slice(0, 260);
+      }
+      var grpAria = normalize((grp.getAttribute && grp.getAttribute('aria-label')) || '');
+      if (!isOptionNoise(grpAria)) return grpAria.slice(0, 260);
+
+      // 3. Scan headings/labels/paragraphs inside grp (skipping anything holding a radio or matching an option text!)
+      var radioLabels = (radios || []).map(function(r) { return getAssociatedRadioLabel(r, grp); }).filter(Boolean);
+      var cands = grp.querySelectorAll('h2, h3, h4, p, [class*="title" i], [class*="question" i], [class*="label" i], label, span, div');
+      for (var cIdx = 0; cIdx < cands.length; cIdx++) {
+        var cand = cands[cIdx];
+        if (!isVisible(cand)) continue;
+        if ((radios || []).some(function(r) { return cand === r || cand.contains(r); })) continue;
+        if (radioLabels.some(function(rl) { return rl === cand || rl.contains(cand); })) continue;
+        if (cand.querySelector && cand.querySelector('[role="radio"]')) continue;
+        var cTxt = dedupeText(cand.innerText || cand.textContent || '');
+        if (!isOptionNoise(cTxt) && cTxt.length <= 260) return cTxt;
+      }
+
+      // 4. Fallback: check previousElementSibling or parent container heading above the radio group
+      var prevSib = grp.previousElementSibling;
+      while (prevSib) {
+        if (isVisible(prevSib)) {
+          var psTxt = dedupeText(prevSib.innerText || prevSib.textContent || '');
+          if (!isOptionNoise(psTxt) && psTxt.length <= 260) return psTxt;
+        }
+        prevSib = prevSib.previousElementSibling;
+      }
+      return '';
+    }
+
     // 2A. Radio groups inside <fieldset> or [role="radiogroup"]
     var coveredRadios = new Set();
+    var coveredAriaRadios = new Set();
     var groups = deepAll('fieldset, [role="radiogroup"]', scope);
     for (var k = 0; k < groups.length; k++) {
       var grp = groups[k];
@@ -967,12 +1117,9 @@ const SHARED_FORM_DOM_HELPERS = `
       var ariaRadios = radios.length === 0 ? Array.prototype.slice.call(grp.querySelectorAll('[role="radio"]')) : [];
       if (radios.length === 0 && ariaRadios.length === 0) continue;
       radios.forEach(function(r) { coveredRadios.add(r); });
+      ariaRadios.forEach(function(r) { coveredAriaRadios.add(r); });
       if (radios.some(function(r) { return r.checked; })) continue;
       if (ariaRadios.some(function(r) { return r.getAttribute('aria-checked') === 'true'; })) continue;
-
-      var legendEl = grp.querySelector('legend, h2, h3, h4, p, [class*="title" i], [class*="label" i], span');
-      var qLabel = legendEl ? normalize(legendEl.innerText || legendEl.textContent || '') : '';
-      if (!qLabel) qLabel = normalize(grp.getAttribute('aria-label') || '') || 'سؤال اختيار متعدد';
 
       var radioOptions = [];
       for (var rIdx = 0; rIdx < radios.length; rIdx++) {
@@ -987,9 +1134,12 @@ const SHARED_FORM_DOM_HELPERS = `
       }
       if (radioOptions.length === 0) continue;
 
+      var qLabel = extractRadioGroupQuestion(grp, radios, radioOptions) || 'سؤال اختيار متعدد';
+
       var rfid = nextId();
       grp.setAttribute('data-sai-field-id', rfid);
       radios.forEach(function(r) { r.setAttribute('data-sai-radio-group', rfid); });
+      ariaRadios.forEach(function(r) { r.setAttribute('data-sai-aria-radio-group', rfid); });
       fields.push({
         id: rfid,
         kind: 'radio',
@@ -1001,21 +1151,30 @@ const SHARED_FORM_DOM_HELPERS = `
       });
     }
 
-    // 2B. Standalone Yes/No & radio groups NOT inside <fieldset> or [role="radiogroup"] (very common in LinkedIn mobile & ATS!)
+    // 2B. Standalone Yes/No & radio groups NOT inside <fieldset> or [role="radiogroup"] (including unnamed React radios!)
     var allRadios = deepAll('input[type="radio"]', scope);
     var looseGroups = {};
     var looseOrder = [];
+    var unnamedWrapList = [];
     for (var lr = 0; lr < allRadios.length; lr++) {
       var rEl = allRadios[lr];
       if (coveredRadios.has(rEl) || rEl.disabled) continue;
-      var rAssoc = rEl.id ? (function() {
-        try {
-          var esc = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(rEl.id) : rEl.id.replace(/"/g, '\\\\"');
-          return document.querySelector('label[for="' + esc + '"]');
-        } catch (e) { return null; }
-      })() : rEl.closest('label');
-      if (!isVisible(rEl) && !isVisible(rAssoc) && !isVisible(rEl.parentElement)) continue;
-      var gKey = rEl.name ? ('name:' + rEl.name) : ('parent:' + (looseOrder.length));
+      var rAssoc = getAssociatedRadioLabel(rEl, scope);
+      var rVisWrap = rEl.closest && rEl.closest('label, [data-test-text-selectable-option], .fb-text-selectable__option, div');
+      if (!isVisible(rEl) && !isVisible(rAssoc) && !isVisible(rEl.parentElement) && !isVisible(rVisWrap)) continue;
+      var gKey = '';
+      if (rEl.name) {
+        gKey = 'name:' + rEl.name;
+      } else {
+        var uWrap = (rEl.closest && rEl.closest('[role="group"], [class*="question" i], [class*="field" i], .form-group, section, li')) ||
+          (rEl.parentElement && rEl.parentElement.parentElement) || rEl.parentElement;
+        var uIdx = unnamedWrapList.indexOf(uWrap);
+        if (uIdx === -1) {
+          unnamedWrapList.push(uWrap);
+          uIdx = unnamedWrapList.length - 1;
+        }
+        gKey = 'wrap:' + uIdx;
+      }
       if (!looseGroups[gKey]) {
         looseGroups[gKey] = [];
         looseOrder.push(gKey);
@@ -1042,19 +1201,7 @@ const SHARED_FORM_DOM_HELPERS = `
       }
       if (gOpts.length === 0) continue;
 
-      // Extract question text cleanly by inspecting header/label elements above the radio circles
-      var gLabel = '';
-      var candidateLbls = questionWrap.querySelectorAll('legend, h2, h3, h4, p, label, span, div');
-      for (var cl = 0; cl < candidateLbls.length; cl++) {
-        var cand = candidateLbls[cl];
-        if (!isVisible(cand)) continue;
-        if (gRadios.some(function(r) { return cand.contains(r); })) continue;
-        var ct = normalize(cand.innerText || cand.textContent || '');
-        if (ct.length >= 6 && ct.length <= 240 && !gOpts.some(function(o) { return o.toLowerCase() === ct.toLowerCase(); })) {
-          gLabel = ct;
-          break;
-        }
-      }
+      var gLabel = extractRadioGroupQuestion(questionWrap, gRadios, gOpts);
       if (!gLabel) {
         gLabel = normalize(questionWrap.getAttribute('aria-label') || gRadios[0].name || 'سؤال اختيار نعم أو لا').replace(/[_\\[\\]]/g, ' ');
       }
@@ -1070,6 +1217,45 @@ const SHARED_FORM_DOM_HELPERS = `
         options: gOpts.slice(0, 20),
         sectionHeading: extractFieldSectionHeading(commonWrap),
         errorText: extractFieldErrorText(questionWrap)
+      });
+    }
+
+    // 2B-2. Standalone [role="radio"] circles NOT inside [role="radiogroup"]
+    var allAriaRadios = deepAll('[role="radio"]', scope).filter(function(ar) { return !coveredAriaRadios.has(ar) && isVisible(ar); });
+    var looseAriaWraps = [];
+    var looseAriaGroups = [];
+    for (var la = 0; la < allAriaRadios.length; la++) {
+      var aEl = allAriaRadios[la];
+      var aWrap = (aEl.closest && aEl.closest('[role="group"], [class*="question" i], [class*="field" i], .form-group, section, li')) ||
+        (aEl.parentElement && aEl.parentElement.parentElement) || aEl.parentElement;
+      var aIdx = looseAriaWraps.indexOf(aWrap);
+      if (aIdx === -1) {
+        looseAriaWraps.push(aWrap);
+        looseAriaGroups.push([aEl]);
+      } else {
+        looseAriaGroups[aIdx].push(aEl);
+      }
+    }
+    for (var lag = 0; lag < looseAriaGroups.length; lag++) {
+      var agList = looseAriaGroups[lag];
+      if (agList.length < 2) continue;
+      if (agList.some(function(r) { return r.getAttribute('aria-checked') === 'true'; })) continue;
+      var agWrap = looseAriaWraps[lag] || agList[0].parentElement || document.body;
+      var agOpts = agList.map(function(r) { return normalize(r.innerText || r.getAttribute('aria-label') || ''); }).filter(Boolean);
+      if (agOpts.length < 2) continue;
+      var agLabel = extractRadioGroupQuestion(agWrap, [], agOpts);
+      if (!agLabel) continue;
+      var agfid = nextId();
+      agWrap.setAttribute('data-sai-field-id', agfid);
+      agList.forEach(function(r) { r.setAttribute('data-sai-aria-radio-group', agfid); });
+      fields.push({
+        id: agfid,
+        kind: 'radio',
+        label: agLabel.slice(0, 260),
+        required: true,
+        options: agOpts.slice(0, 20),
+        sectionHeading: extractFieldSectionHeading(agWrap),
+        errorText: extractFieldErrorText(agWrap)
       });
     }
 
@@ -1092,13 +1278,7 @@ const SHARED_FORM_DOM_HELPERS = `
       directBtns.forEach(function(b) { seenToggleBtns.add(b); });
       if (alreadyActive) continue;
       var tQuestionWrap = tWrap.parentElement || tWrap;
-      var tLabel = '';
-      var tPrev = tWrap.previousElementSibling;
-      if (tPrev && isVisible(tPrev)) tLabel = normalize(tPrev.innerText || tPrev.textContent || '');
-      if (!tLabel) {
-        var tLblEl = tQuestionWrap.querySelector('label, legend, h3, h4, p');
-        if (tLblEl && !tWrap.contains(tLblEl)) tLabel = normalize(tLblEl.innerText || tLblEl.textContent || '');
-      }
+      var tLabel = extractRadioGroupQuestion(tQuestionWrap, [], bTexts);
       if (!tLabel || tLabel.length < 4) continue;
 
       var tfid = nextId();
@@ -1183,6 +1363,7 @@ const SHARED_FORM_DOM_HELPERS = `
     var unanswerableReason = null;
 
     for (var j = 0; j < fields.length; j++) {
+      post({ type: 'SCRIPT_HEARTBEAT' });
       var f = fields[j];
       var ans = answerMap[f.id];
       if (!ans || !ans.canAnswer) {
@@ -1254,7 +1435,8 @@ const SHARED_FORM_DOM_HELPERS = `
         var taggedRadios = deepAll('[data-sai-radio-group="' + f.id.replace(/"/g, '\\\\"') + '"]', container || document);
         var radios = taggedRadios.length > 0 ? taggedRadios : Array.prototype.slice.call(el.querySelectorAll('input[type="radio"]'));
         var toggleBtns = deepAll('[data-sai-toggle-group="' + f.id.replace(/"/g, '\\\\"') + '"]', container || document);
-        var ariaRadios = (radios.length === 0 && toggleBtns.length === 0) ? Array.prototype.slice.call(el.querySelectorAll('[role="radio"]')) : [];
+        var taggedAria = deepAll('[data-sai-aria-radio-group="' + f.id.replace(/"/g, '\\\\"') + '"]', container || document);
+        var ariaRadios = taggedAria.length > 0 ? taggedAria : ((radios.length === 0 && toggleBtns.length === 0) ? Array.prototype.slice.call(el.querySelectorAll('[role="radio"]')) : []);
         var chosen = null;
         for (var r = 0; r < radios.length; r++) {
           var rLabel = labelForControl(el, radios[r]).toLowerCase();
@@ -1278,17 +1460,32 @@ const SHARED_FORM_DOM_HELPERS = `
           if (chosen.id) {
             try {
               var escRadioId = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(chosen.id) : chosen.id.replace(/"/g, '\\\\"');
-              assocLabel = el.querySelector('label[for="' + escRadioId + '"]') || document.querySelector('label[for="' + escRadioId + '"]');
+              var chosenRoot = chosen.getRootNode ? chosen.getRootNode() : document;
+              assocLabel = (chosenRoot && chosenRoot.querySelector ? chosenRoot.querySelector('label[for="' + escRadioId + '"]') : null) ||
+                el.querySelector('label[for="' + escRadioId + '"]') ||
+                document.querySelector('label[for="' + escRadioId + '"]');
             } catch (e) {}
           }
           if (!assocLabel && chosen.closest) assocLabel = chosen.closest('label');
-          var tapTarget = (assocLabel && isVisible(assocLabel)) ? assocLabel : (isVisible(chosen) ? chosen : (chosen.parentElement || chosen));
+          var optContainer = chosen.closest && chosen.closest('[data-test-text-selectable-option], .fb-text-selectable__option');
+          var tapTarget = (assocLabel && isVisible(assocLabel))
+            ? assocLabel
+            : ((optContainer && isVisible(optContainer)) ? optContainer : (isVisible(chosen) ? chosen : (chosen.parentElement || chosen)));
           await humanTap(tapTarget);
+          await sleep(140);
           if (!chosen.checked) {
-            chosen.checked = true;
+            // React/Ember controlled radio fallback using native prototype setter + click/input/change
+            try {
+              var chkDesc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'checked');
+              if (chkDesc && chkDesc.set) chkDesc.set.call(chosen, true);
+              else chosen.checked = true;
+            } catch (e) { chosen.checked = true; }
+            try { chosen.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })); } catch (e) {}
             try { chosen.dispatchEvent(new Event('input', { bubbles: true })); } catch (e) {}
             try { chosen.dispatchEvent(new Event('change', { bubbles: true })); } catch (e) {}
-            try { chosen.click(); } catch (e) {}
+            if (assocLabel && !chosen.checked) {
+              try { assocLabel.click(); } catch (e) {}
+            }
           }
           el.dataset.saiFilled = '1';
           filledCount += 1;
@@ -1404,8 +1601,8 @@ export function buildExtractJobsScript(
   }
 
   function isNoiseLine(line) {
-    return /^(التقدم السهل|التقديم السهل|التقديم السريع|التقدم السريع|تقديم سريع|تقدم سريع|easy apply|quick apply|تم التقدم|تم التقديم|applied|مروّج|مروج|promoted|جديد|new|منذ\\s|\\d+\\s*(d|w|h|m|mo|day|week|hour|month)|جارٍ|جاري|actively reviewing|be an early applicant|كن من أوائل|توصيل سريع|×|x)$/i.test(line)
-      || /التقدم السهل|التقديم السهل|التقديم السريع|التقدم السريع|easy apply|quick apply|مراجعة المتقدمين|actively reviewing|منذ\\s+\\d|ago$/i.test(line);
+    return /^(التقدم السهل|التقديم السهل|التقديم السريع|التقدم السريع|تقديم سريع|تقدم سريع|التقديم الفوري|تقديم فوري|easy apply|quick apply|instant apply|تم التقدم|تم التقديم|applied|مروّج|مروج|promoted|جديد|new|منذ\\s|\\d+\\s*(d|w|h|m|mo|day|week|hour|month)|جارٍ|جاري|actively reviewing|be an early applicant|كن من أوائل|توصيل سريع|×|x)$/i.test(line)
+      || /التقدم السهل|التقديم السهل|التقديم السريع|التقدم السريع|التقديم الفوري|easy apply|quick apply|instant apply|مراجعة المتقدمين|actively reviewing|منذ\\s+\\d|ago$/i.test(line);
   }
 
   function cleanJobTitle(raw) {
@@ -1427,7 +1624,7 @@ export function buildExtractJobsScript(
   function parseCardDetails(container, fallbackTitle, fallbackCity) {
     var rawText = (container && container.innerText) || '';
     var alreadyApplied = /تم التقدم|تم التقديم|\\bapplied\\b/i.test(rawText);
-    var isEasyApply = /التقدم السهل|التقديم السهل|تقدم سهل|التقديم السريع|التقدم السريع|تقديم سريع|تقدم سريع|easy apply|quick apply/i.test(rawText);
+    var isEasyApply = /التقدم السهل|التقديم السهل|تقدم سهل|التقديم السريع|التقدم السريع|تقديم سريع|تقدم سريع|التقديم الفوري|تقديم فوري|easy apply|quick apply|instant apply/i.test(rawText);
     var lines = rawText
       .split('\\n')
       .map(function(s) { return normalize(s); })
@@ -1697,6 +1894,19 @@ export function buildProcessCurrentJobScript(options: {
     return null;
   }
 
+  function isInsideJobListCard(el) {
+    if (!el || !el.closest) return false;
+    if (el.closest('[componentkey^="job-card-component-ref-"], [data-occludable-job-id], li[data-job-id], [role="listitem"][data-job-id]')) {
+      return true;
+    }
+    // Only treat [data-job-id] as a card when nested inside a list/aside (NEVER reject main job detail header!)
+    var jobIdHost = el.closest('[data-job-id]');
+    if (jobIdHost && (jobIdHost.closest('ul, ol, aside') || jobIdHost.getAttribute('role') === 'listitem')) {
+      return true;
+    }
+    return false;
+  }
+
   function isFilterChip(el) {
     if (!el) return false;
     if (el.getAttribute('aria-pressed') !== null || el.getAttribute('aria-checked') !== null) {
@@ -1717,12 +1927,12 @@ export function buildProcessCurrentJobScript(options: {
     for (var i = 0; i < items.length; i++) {
       var el = items[i];
       if (!isVisible(el) || el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
-      // Never treat a whole job card (which contains the words "Easy Apply") as the button
-      if (el.closest('[componentkey^="job-card-component-ref-"], [data-job-id], [data-occludable-job-id]') && scope === document) continue;
-      if (scope === document && (isFilterChip(el) || el.closest('[role="radiogroup"], [role="toolbar"]') || el.getAttribute('role') === 'radio')) continue;
+      // Never treat a job card in a list as the active Apply button
+      if (scope === document && isInsideJobListCard(el)) continue;
+      if (scope === document && (isFilterChip(el) || el.closest('[role="radiogroup"]') || el.getAttribute('role') === 'radio')) continue;
       var label = cleanLabel(el.getAttribute('aria-label') || '');
       var text = cleanLabel(el.innerText || el.textContent || el.value || '');
-      if ((label.length <= 120 && pattern.test(label)) || (text.length <= 55 && pattern.test(text))) {
+      if ((label.length <= 140 && pattern.test(label)) || (text.length <= 100 && pattern.test(text))) {
         return el;
       }
     }
@@ -1730,28 +1940,42 @@ export function buildProcessCurrentJobScript(options: {
   }
 
   function findEasyApply() {
-    var easyRe = /easy apply|quick apply|التقدم السهل|التقديم السهل|تقدم سهل|تقديم سهل|التقديم السريع|التقدم السريع|تقديم سريع|تقدم سريع/i;
+    var easyRe = /easy apply|quick apply|1-click apply|instant apply|fast apply|التقدم السهل|التقديم السهل|تقدم سهل|تقديم سهل|التقديم السريع|التقدم السريع|تقديم سريع|تقدم سريع|التقديم الفوري|التقدم الفوري|تقديم فوري|تقدم فوري|تقدم بسهولة|تقديم بسهولة/i;
+
+    // 1. Direct LinkedIn SDUI / Easy Apply / Quick Apply links
     var links = deepAll('a[href*="openSDUIApplyFlow"], a[href*="/apply/"][href*="/jobs/view/"]').filter(function(a) {
-      if (!isVisible(a)) return false;
+      if (!isVisible(a) || isInsideJobListCard(a)) return false;
       var href = String(a.getAttribute('href') || a.href || '');
-      // Never treat external/offsite apply links ("التقدم ↗" / openOffsiteApply) as Easy Apply
-      if (/offsite|external/i.test(href) || a.getAttribute('target') === '_blank') return false;
       var label = cleanLabel(a.getAttribute('aria-label') || '');
       var text = cleanLabel(a.innerText || a.textContent || '');
+      // Never treat external/offsite apply links ("التقدم ↗" / openOffsiteApply) as Easy Apply
+      if (/offsite|external/i.test(href) && !easyRe.test(label) && !easyRe.test(text)) return false;
       if (easyRe.test(label) || easyRe.test(text)) return true;
-      // Only trust openSDUIApplyFlow without explicit text if it does NOT look like a plain external Apply button
+      if (a.getAttribute('target') === '_blank') return false;
       if (/openSDUIApplyFlow/i.test(href) && !/^(التقدم|تقدم|apply|apply now)$/i.test(text)) return true;
       return false;
     });
     if (links.length) return links[0];
+
+    // 2. LinkedIn dedicated Easy Apply / Quick Apply button classes & data hooks (works inside role="toolbar" and main [data-job-id]!)
+    var dedicated = deepAll('button.jobs-apply-button, [data-live-test-job-apply-button], [id*="jobs-apply-button" i], button[aria-label*="Easy Apply" i], button[aria-label*="Quick Apply" i], button[aria-label*="التقديم السريع"], button[aria-label*="التقدم السريع"], button[aria-label*="التقدم السهل"], button[aria-label*="التقديم السهل"]').filter(function(el) {
+      if (!isVisible(el) || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+      if (isInsideJobListCard(el) || isFilterChip(el)) return false;
+      var label = cleanLabel(el.getAttribute('aria-label') || '');
+      var text = cleanLabel(el.innerText || el.textContent || '');
+      return easyRe.test(label) || easyRe.test(text);
+    });
+    if (dedicated.length) return dedicated[0];
+
+    // 3. Broad button/link match across document (allows text up to 120 chars & role="toolbar" action bars)
     return findActionElement(document, easyRe, true);
   }
 
   function findExternalApply() {
-    var easyRe = /easy apply|quick apply|التقدم السهل|التقديم السهل|تقدم سهل|تقديم سهل|التقديم السريع|التقدم السريع|تقديم سريع|تقدم سريع/i;
+    var easyRe = /easy apply|quick apply|1-click apply|instant apply|fast apply|التقدم السهل|التقديم السهل|تقدم سهل|تقديم سهل|التقديم السريع|التقدم السريع|تقديم سريع|تقدم سريع|التقديم الفوري|التقدم الفوري|تقديم فوري|تقدم فوري|تقدم بسهولة|تقديم بسهولة/i;
     var extLinks = deepAll('a[href*="offsite" i], a[href*="externalApply" i], a[href*="openOffsiteApply" i]').filter(function(a) {
       if (!isVisible(a)) return false;
-      if (a.closest('[componentkey^="job-card-component-ref-"], [data-job-id], [data-occludable-job-id], nav, footer')) return false;
+      if (isInsideJobListCard(a) || a.closest('nav, footer')) return false;
       var txt = cleanLabel((a.getAttribute('aria-label') || '') + ' ' + (a.innerText || a.textContent || ''));
       return !easyRe.test(txt);
     });
@@ -1761,12 +1985,12 @@ export function buildProcessCurrentJobScript(options: {
     for (var i = 0; i < candidates.length; i++) {
       var el = candidates[i];
       if (!isVisible(el) || el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
-      if (el.closest('[componentkey^="job-card-component-ref-"], [data-job-id], [data-occludable-job-id], nav, footer, [role="tablist"], [role="menubar"]')) continue;
+      if (isInsideJobListCard(el) || el.closest('nav, footer, [role="tablist"], [role="menubar"]')) continue;
       if (isFilterChip(el)) continue;
       var label = cleanLabel(el.getAttribute('aria-label') || '').replace(/[\\u2190-\\u21FF\\u2B00-\\u2BFF↗↘→←]/g, '').trim();
       var text = cleanLabel(el.innerText || el.textContent || '').replace(/[\\u2190-\\u21FF\\u2B00-\\u2BFF↗↘→←]/g, '').trim();
       if (easyRe.test(label) || easyRe.test(text)) continue;
-      if (text.length <= 45 && /^(apply|apply now|apply externally|تقدم|تقدم الآن|التقدم|التقديم|التقدم الآن|التقديم الآن)$/i.test(text)) {
+      if (text.length <= 45 && /^(apply|apply now|apply externally|تقدم|تقدم الآن|تقدم الان|التقدم|التقديم|التقدم الآن|التقدم الان|التقديم الآن|التقديم الان)$/i.test(text)) {
         return el;
       }
       if (label.length <= 140 && (/apply on company|apply externally|external apply|التقدم على موقع|تقدم عبر موقع|التقديم على موقع|التقدم لوظيفة|التقدم للوظيفة/i.test(label))) {
@@ -2107,11 +2331,44 @@ export function buildProcessCurrentJobScript(options: {
     }
 
     var aiAnswersUsedCount = 0;
-    var easySubmitPattern = /submit application|submit for apply|submit my application|submit & apply|submit and apply|submit form|send application|إرسال الطلب|إرسال طلب التوظيف|إرسال طلب|تقديم الطلب|تقديم طلب|إرسال التقديم|تأكيد وإرسال|تأكيد الطلب|إنهاء التقديم|^إرسال$|^تقديم$|^submit$/i;
+    var easySubmitPattern = /submit application|submit for apply|submit my application|submit & apply|submit and apply|submit registration|complete registration|confirm registration|complete application|confirm application|register & apply|save & submit|submit form|send application|إرسال الطلب|ارسال الطلب|إرسال طلب التوظيف|إرسال طلب|ارسال طلب|تقديم الطلب|تقديم طلب|إرسال التقديم|تأكيد وإرسال|تاكيد وارسال|تأكيد التسجيل|تاكيد التسجيل|إتمام التسجيل|اتمام التسجيل|تسجيل الطلب|حفظ وإرسال|تأكيد التقديم|إتمام التقديم|تأكيد الطلب|إنهاء التقديم|^إرسال$|^ارسال$|^تقديم$|^تسجيل$|^submit$|^finish$/i;
     var easyNextPattern = /review your application|review|مراجعة الطلب|مراجعة|continue to next step|continue|next|التالي|متابعة/i;
-    var easyConfirmPattern = /تم إرسال طلبك|تم إرسال الطلب|تم إرسال|تم التقدم|تم التقديم|application (was )?sent|application submitted|your application was sent|thanks for applying/i;
+    var easyConfirmPattern = /تم إرسال طلبك|تم ارسال طلبك|تم إرسال الطلب|تم ارسال الطلب|تم إرسال|تم التقدم|تم التقديم|application (was )?sent|application submitted|your application was sent|thanks for applying|thank you for applying/i;
 
-    for (var step = 1; step <= 12; step++) {
+    async function findEasySubmitButton(scope) {
+      var btn = findActionElement(scope, easySubmitPattern, false) ||
+        findActionElement(scope, easySubmitPattern, true) ||
+        findActionElement(document, /submit application|submit for apply|submit registration|إرسال الطلب|ارسال الطلب|تقديم الطلب|تأكيد التسجيل|إتمام التقديم/i, true);
+      if (btn) return btn;
+      // Scroll BOTH modal container and window to bottom in case Submit sits below the fold
+      try { if (scope && scope.scrollHeight > scope.clientHeight + 20) scope.scrollTop = scope.scrollHeight; } catch (e) {}
+      try { window.scrollTo(0, document.body.scrollHeight || 9999); } catch (e) {}
+      await sleep(350);
+      btn = findActionElement(scope, easySubmitPattern, false) ||
+        findActionElement(scope, easySubmitPattern, true) ||
+        findActionElement(document, /submit application|submit for apply|submit registration|إرسال الطلب|ارسال الطلب|تقديم الطلب|تأكيد التسجيل|إتمام التقديم/i, true);
+      if (btn) return btn;
+      // If a matching Submit button exists but is momentarily disabled right after last field blur, blur active element and wait up to 1.2s
+      var allBtns = deepAll('button, [role="button"], input[type="submit"]', scope || document);
+      var maybeDisabled = allBtns.find(function(b) {
+        if (!isVisible(b)) return false;
+        var bt = cleanLabel((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || b.textContent || b.value || ''));
+        return easySubmitPattern.test(bt);
+      });
+      if (maybeDisabled) {
+        try { if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); } catch (e) {}
+        for (var dw = 0; dw < 4; dw++) {
+          await sleep(300);
+          if (!maybeDisabled.disabled && maybeDisabled.getAttribute('aria-disabled') !== 'true') {
+            return maybeDisabled;
+          }
+        }
+      }
+      return null;
+    }
+
+    for (var step = 1; step <= 14; step++) {
+      post({ type: 'SCRIPT_HEARTBEAT' });
       var stepSec = detectSecurityIssue();
       if (stepSec) {
         await dismissModalSafely();
@@ -2140,7 +2397,7 @@ export function buildProcessCurrentJobScript(options: {
         return;
       }
 
-      // 0. If an OTP / Verification Code box appeared, focus it & wait for user's iOS keyboard AutoFill tap
+      // 0. If an OTP / Verification Code box appeared, tap/focus it & wait for user's iOS keyboard AutoFill tap
       if (findEmptyOtpInputs(container).length > 0) {
         await waitForOtpEntry(container);
       }
@@ -2148,6 +2405,7 @@ export function buildProcessCurrentJobScript(options: {
       // 1. Scan unanswered questions in this step (including standalone Yes/No radios & toggles)
       var unansweredFields = scanUnansweredFields(container, false);
       dbg('form.step', { step: step, fields: unansweredFields.map(function(f) { return f.kind + ':' + f.label.slice(0, 40); }) });
+      var stepUnanswerable = null;
       if (unansweredFields.length > 0) {
         if (!AI_ENABLED) {
           await dismissModalSafely();
@@ -2173,28 +2431,20 @@ export function buildProcessCurrentJobScript(options: {
 
         var appliedRes = await applyAnswersToContainer(container, unansweredFields, agentResp.answers);
         aiAnswersUsedCount += appliedRes.filledCount;
+        stepUnanswerable = appliedRes.unanswerableReason || null;
         await humanPause(450, 800);
 
-        if (appliedRes.unanswerableReason) {
-          await dismissModalSafely();
-          post({
-            type: 'JOB_MANUAL_REQUIRED',
-            reason: 'تحتاج تدخل يدوي: ' + appliedRes.unanswerableReason,
-            resolvedJobId: resolvedJobId
-          });
-          return;
+        // If some fields filled and an unanswerable remained, re-scan once to verify if anything genuinely required is still blank
+        if (stepUnanswerable) {
+          var stillEmpty = scanUnansweredFields(container, false);
+          if (stillEmpty.length === 0) {
+            stepUnanswerable = null;
+          }
         }
       }
 
-      // 2. Check for Submit button (Arabic + English) inside modal or document footer — scroll bottom if needed
-      var submitBtn = findActionElement(container, easySubmitPattern, false) ||
-        findActionElement(document, /submit application|submit for apply|إرسال الطلب|تقديم الطلب/i, false);
-      if (!submitBtn && container.scrollHeight > container.clientHeight + 40) {
-        try { container.scrollTop = container.scrollHeight; } catch (e) {}
-        await sleep(350);
-        submitBtn = findActionElement(container, easySubmitPattern, false) ||
-          findActionElement(document, /submit application|submit for apply|إرسال الطلب|تقديم الطلب/i, false);
-      }
+      // 2. Always check for final Submit button BEFORE deciding to leave — NEVER move on without pressing Submit when ready!
+      var submitBtn = await findEasySubmitButton(container);
       if (submitBtn) {
         if (DRY_RUN) {
           await dismissModalSafely();
@@ -2203,6 +2453,17 @@ export function buildProcessCurrentJobScript(options: {
             reason: aiAnswersUsedCount > 0
               ? ('نجحت التجربة — أجاب الوكيل الذكي على ' + aiAnswersUsedCount + ' أسئلة ووصل لزر الإرسال (لم يتم الإرسال)')
               : 'نجحت التجربة — النموذج جاهز بسيرتك المحفوظة بدون أسئلة إضافية (لم يتم الإرسال)',
+            resolvedJobId: resolvedJobId
+          });
+          return;
+        }
+
+        // Only block Submit if a genuinely required field on this Submit page is STILL unanswered
+        if (stepUnanswerable && scanUnansweredFields(container, false).length > 0) {
+          await dismissModalSafely();
+          post({
+            type: 'JOB_MANUAL_REQUIRED',
+            reason: 'تحتاج تدخل يدوي قبل الإرسال: ' + stepUnanswerable,
             resolvedJobId: resolvedJobId
           });
           return;
@@ -2229,12 +2490,12 @@ export function buildProcessCurrentJobScript(options: {
           }
           clearTapPrompt();
         } else {
-          // Try clicking Submit up to 2 times — if first click reveals a missed radio/field or OTP, solve it and re-click Submit!
-          for (var submitTry = 1; submitTry <= 2; submitTry++) {
-            var activeSubmit = findActionElement(getActiveApplyContainer() || document, easySubmitPattern, false) || submitBtn;
+          // Try clicking Submit up to 3 times — if clicking reveals a missed Yes/No radio, field, or OTP, solve it and re-click Submit!
+          for (var submitTry = 1; submitTry <= 3; submitTry++) {
+            var activeSubmit = (await findEasySubmitButton(getActiveApplyContainer() || document)) || submitBtn;
             if (!activeSubmit) break;
             post({ type: 'SCRIPT_PROGRESS', message: 'جاري الضغط على زر إرسال الطلب (Submit)...' });
-            await humanPause(550, 1050);
+            await humanPause(550, 950);
             dbg('submit.click', { attempt: submitTry });
             await humanTap(activeSubmit);
             await sleep(800 + Math.random() * 400);
@@ -2259,8 +2520,7 @@ export function buildProcessCurrentJobScript(options: {
                 confirmed = true;
                 break;
               }
-              // Early exit from wait loop if Submit is still on screen with an alert or OTP on attempt 1
-              if (submitTry === 1 && confirmWait >= 5) {
+              if (submitTry < 3 && confirmWait >= 5) {
                 var curModal = getActiveApplyContainer();
                 if (curModal && (findEmptyOtpInputs(curModal).length > 0 || findVisibleValidationAlert(curModal))) {
                   break;
@@ -2269,9 +2529,9 @@ export function buildProcessCurrentJobScript(options: {
             }
             if (confirmed) break;
 
-            // Before giving up on Submit, check if OTP or missed required fields blocked submission!
+            // Before retrying Submit, solve any revealed OTP or missed required field/radio!
             var retryModal = getActiveApplyContainer();
-            if (retryModal && submitTry === 1) {
+            if (retryModal && submitTry < 3) {
               if (findEmptyOtpInputs(retryModal).length > 0) {
                 await waitForOtpEntry(retryModal);
                 continue;
@@ -2310,9 +2570,24 @@ export function buildProcessCurrentJobScript(options: {
         return;
       }
 
+      // If no Submit yet AND a genuinely required field on this intermediate step could not be answered, stop cleanly
+      if (stepUnanswerable && scanUnansweredFields(container, false).length > 0) {
+        await dismissModalSafely();
+        post({
+          type: 'JOB_MANUAL_REQUIRED',
+          reason: 'تحتاج تدخل يدوي: ' + stepUnanswerable,
+          resolvedJobId: resolvedJobId
+        });
+        return;
+      }
+
       // 3. Advance to Review / Next / Continue step
-      var nextBtn = findActionElement(container, easyNextPattern, false);
+      var nextBtn = findActionElement(container, easyNextPattern, false) ||
+        findActionElement(container, easyNextPattern, true);
       if (!nextBtn) {
+        // Last chance: scroll bottom and re-check Submit before giving up
+        var lateSubmit = await findEasySubmitButton(container);
+        if (lateSubmit) continue;
         await dismissModalSafely();
         post({
           type: 'JOB_MANUAL_REQUIRED',
@@ -2323,7 +2598,6 @@ export function buildProcessCurrentJobScript(options: {
       }
 
       post({ type: 'SCRIPT_PROGRESS', message: 'الخطوة ' + step + ': جاري الانتقال للتالي / المراجعة...' });
-      // Compare FULL normalized modal text (not just first 300 chars, which is static header on Review step!)
       var beforeFingerprint = normalize(container.innerText || '');
       await humanPause(450, 900);
       await humanTap(nextBtn);
@@ -2336,11 +2610,15 @@ export function buildProcessCurrentJobScript(options: {
         }));
         return;
       }
-      await humanPause(600, 1100);
+      await humanPause(600, 1000);
 
-      // If LinkedIn surfaced a validation error on an unlabelled field, let AI try once more!
+      // If LinkedIn surfaced a validation error, OTP, or missed Yes/No radio, solve it before moving on!
       var updatedContainer = getActiveApplyContainer();
       if (updatedContainer) {
+        if (findEmptyOtpInputs(updatedContainer).length > 0) {
+          await waitForOtpEntry(updatedContainer);
+          continue;
+        }
         var alertMsg = findVisibleValidationAlert(updatedContainer);
         if (alertMsg && AI_ENABLED) {
           var retryFields = scanUnansweredFields(updatedContainer, true);
@@ -2355,7 +2633,7 @@ export function buildProcessCurrentJobScript(options: {
             var retryApplied = await applyAnswersToContainer(updatedContainer, retryFields, retryResp.answers);
             aiAnswersUsedCount += retryApplied.filledCount;
             await humanPause(450, 800);
-            if (!retryApplied.unanswerableReason && retryApplied.filledCount > 0) {
+            if (retryApplied.filledCount > 0) {
               var retryNext = findActionElement(updatedContainer, easyNextPattern, false);
               if (retryNext) {
                 await humanTap(retryNext);
@@ -2368,7 +2646,7 @@ export function buildProcessCurrentJobScript(options: {
                   }));
                   return;
                 }
-                await humanPause(600, 1100);
+                await humanPause(600, 1000);
               }
             }
           }
@@ -2376,8 +2654,11 @@ export function buildProcessCurrentJobScript(options: {
 
         var finalContainer = getActiveApplyContainer();
         if (finalContainer) {
-          // If Submit button is now visible on this step (e.g. Review step), proceed immediately to next iteration!
-          if (findActionElement(finalContainer, easySubmitPattern, false)) {
+          // If Submit button is now visible on this step (e.g. Review step), proceed immediately to press Submit!
+          if (await findEasySubmitButton(finalContainer)) {
+            continue;
+          }
+          if (findEmptyOtpInputs(finalContainer).length > 0) {
             continue;
           }
           var stillAlert = findVisibleValidationAlert(finalContainer);
@@ -2524,7 +2805,7 @@ export function buildAutoFillExternalCareerScript(options: {
   var heartbeat = setInterval(function() { post({ type: 'SCRIPT_HEARTBEAT' }); }, 3000);
   dbg('external.start', { host: location.hostname, path: location.pathname.slice(0, 80) });
 
-  function findExtButton(root, pattern, includeLinks) {
+  function findExtButton(root, pattern, includeLinks, allowRegister) {
     var scope = root || document;
     var selector = includeLinks
       ? 'button, a, [role="button"], input[type="submit"], input[type="button"]'
@@ -2540,8 +2821,9 @@ export function buildAutoFillExternalCareerScript(options: {
       var combinedBtn = (label + ' ' + text).trim();
       // Never click "Apply with LinkedIn" / "Autofill with LinkedIn" / OAuth / Dropbox / Google Drive / Locate me buttons!
       if (/with linkedin|using linkedin|from linkedin|autofill with|import.*profile|with indeed|with google|with apple|dropbox|google drive|locate me/i.test(combinedBtn)) continue;
-      if (/^(sign in|log in|login|register|create account|تسجيل الدخول|إنشاء حساب|بحث|search|back|cancel|رجوع|إلغاء)$/i.test(text)) continue;
-      if ((label.length <= 120 && pattern.test(label)) || (text.length <= 65 && pattern.test(text))) {
+      if (/^(sign in|log in|login|create account|تسجيل الدخول|إنشاء حساب|انشاء حساب|بحث|search|back|cancel|رجوع|إلغاء|الغاء)$/i.test(text)) continue;
+      if (!allowRegister && /^(register|تسجيل)$/i.test(text)) continue;
+      if ((label.length <= 130 && pattern.test(label)) || (text.length <= 80 && pattern.test(text))) {
         return el;
       }
     }
@@ -2597,7 +2879,7 @@ export function buildAutoFillExternalCareerScript(options: {
 
   function hasSuccessConfirmation() {
     var txt = cleanLabel(deepText(document.body)).slice(0, 4000);
-    if (/thank you for applying|thanks for applying|application (has been )?(received|submitted|sent)|we have received your application|we('ve| have) received your|successfully submitted|your application is complete|you have applied|تم استلام طلبك|تم إرسال طلبك|شكراً لتقديمك|تم التقديم بنجاح/i.test(txt)) {
+    if (/thank you for applying|thanks for applying|application (has been )?(received|submitted|sent)|we have received your application|we('ve| have) received your|successfully submitted|your application is complete|you have applied|تم استلام طلبك|تم إرسال طلبك|تم ارسال طلبك|شكراً لتقديمك|شكرا لتقديمك|تم التقديم بنجاح/i.test(txt)) {
       return true;
     }
     return false;
@@ -2606,7 +2888,7 @@ export function buildAutoFillExternalCareerScript(options: {
   function dismissCookieBanner() {
     var cookieBtn = findExtButton(
       document,
-      /^(accept all|accept cookies|accept|agree|i accept|allow all|got it|قبول الكل|موافق|أوافق)$/i,
+      /^(accept all|accept cookies|accept|agree|i accept|allow all|got it|قبول الكل|موافق|أوافق|اوافق)$/i,
       false
     );
     if (cookieBtn) {
@@ -2614,11 +2896,11 @@ export function buildAutoFillExternalCareerScript(options: {
     }
   }
 
-  var extCtaExactRe = /^(apply|apply now|apply for this job|apply for job|apply for position|apply for this position|apply to job|apply to this job|apply manually|start application|apply online|quick apply|easy apply|submit for apply|تقدم|تقدم الآن|التقدم للوظيفة|التقدم|التقديم|التقديم السريع|التقدم السريع|قدّم الآن|تقديم الآن|ابدأ التقديم)$/i;
-  var extCtaLooseRe = /apply for this|apply for job|apply for position|apply to this|apply now|apply manually|start application|submit for apply|التقدم للوظيفة|تقدم لهذه الوظيفة|ابدأ التقديم|التقديم السريع/i;
+  var extCtaExactRe = /^(apply|apply now|apply for this job|apply for job|apply for position|apply for this position|apply to job|apply to this job|apply manually|start application|apply online|quick apply|easy apply|fast apply|instant apply|one-click apply|submit for apply|تقدم|تقدم الآن|تقدم الان|التقدم للوظيفة|التقديم للوظيفة|تقديم للوظيفة|التقدم|التقديم|التقديم السريع|التقدم السريع|تقديم سريع|تقدم سريع|التقديم الفوري|تقديم فوري|قدّم الآن|تقديم الآن|تقديم الان|ابدأ التقديم)$/i;
+  var extCtaLooseRe = /apply for this|apply for job|apply for position|apply to this|apply now|apply manually|start application|quick apply|fast apply|instant apply|submit for apply|التقدم للوظيفة|التقديم للوظيفة|تقدم لهذه الوظيفة|ابدأ التقديم|التقديم السريع|التقدم السريع|تقديم سريع/i;
 
-  var extSubmitExactRe = /^(submit|submit application|submit for apply|submit & apply|submit and apply|submit my application|submit form|submit resume|submit cv|confirm & submit|confirm and submit|apply|apply now|apply for this job|send application|send my application|complete application|finish|finish application|إرسال الطلب|إرسال طلب|إرسال|تقديم الطلب|تقديم طلب|تقديم|تأكيد وإرسال|إتمام الطلب)$/i;
-  var extSubmitLooseRe = /submit application|submit for apply|submit & apply|submit and apply|submit my application|send application|send my application|confirm & submit|confirm and submit|complete application|إرسال الطلب|تقديم الطلب|تأكيد وإرسال/i;
+  var extSubmitExactRe = /^(submit|submit application|submit for apply|submit & apply|submit and apply|submit registration|complete registration|confirm registration|register & apply|register and apply|save & submit|save and submit|submit my application|submit form|submit resume|submit cv|confirm & submit|confirm and submit|confirm & apply|apply|apply now|apply for this job|send application|send my application|complete application|finish|finish application|register|إرسال الطلب|ارسال الطلب|إرسال طلب|ارسال طلب|إرسال|ارسال|تقديم الطلب|تقديم طلب|تقديم|تأكيد وإرسال|تاكيد وارسال|تأكيد التسجيل|تاكيد التسجيل|إتمام التسجيل|اتمام التسجيل|تسجيل الطلب|تسجيل|حفظ وإرسال|إرسال التسجيل|إتمام التقديم|إتمام الطلب|تأكيد التقديم)$/i;
+  var extSubmitLooseRe = /submit application|submit for apply|submit & apply|submit and apply|submit registration|complete registration|confirm registration|register & apply|register and apply|save & submit|submit my application|send application|send my application|confirm & submit|confirm and submit|complete application|إرسال الطلب|ارسال الطلب|تقديم الطلب|تأكيد وإرسال|تأكيد التسجيل|تاكيد التسجيل|إتمام التسجيل|تسجيل الطلب|حفظ وإرسال|إتمام التقديم/i;
 
   var extNextExactRe = /^(next|next step|continue|save and continue|save & continue|proceed|review|review application|التالي|الخطوة التالية|متابعة|حفظ ومتابعة|مراجعة|مراجعة الطلب)$/i;
 
@@ -2771,12 +3053,43 @@ export function buildAutoFillExternalCareerScript(options: {
 
       var needsResumeFile = hasRequiredEmptyFileUpload(container);
 
-      var submitBtn = findExtButton(container, extSubmitExactRe, true) ||
-        findExtButton(container, extSubmitLooseRe, true) ||
-        findExtButton(document, extSubmitLooseRe, true) ||
-        findExtButton(document, extSubmitExactRe, true);
-      var nextBtn = findExtButton(container, extNextExactRe, false) ||
-        findExtButton(document, extNextExactRe, false);
+      var allowRegSubmit = totalFilled > 0 || fields.length > 0;
+      async function findExtSubmitButton(scope) {
+        var b = findExtButton(scope, extSubmitExactRe, true, allowRegSubmit) ||
+          findExtButton(scope, extSubmitLooseRe, true, allowRegSubmit) ||
+          findExtButton(document, extSubmitLooseRe, true, allowRegSubmit) ||
+          findExtButton(document, extSubmitExactRe, true, allowRegSubmit);
+        if (b) return b;
+        try { if (scope && scope.scrollHeight > scope.clientHeight + 20) scope.scrollTop = scope.scrollHeight; } catch (e) {}
+        try { window.scrollTo(0, document.body.scrollHeight || 9999); } catch (e) {}
+        await sleep(350);
+        b = findExtButton(scope, extSubmitExactRe, true, allowRegSubmit) ||
+          findExtButton(scope, extSubmitLooseRe, true, allowRegSubmit) ||
+          findExtButton(document, extSubmitLooseRe, true, allowRegSubmit) ||
+          findExtButton(document, extSubmitExactRe, true, allowRegSubmit);
+        if (b) return b;
+        // Wait briefly if Submit button is momentarily disabled right after final input blur
+        var allExtBtns = deepAll('button, [role="button"], input[type="submit"]', scope || document);
+        var maybeDis = allExtBtns.find(function(x) {
+          if (!isVisible(x)) return false;
+          var xt = cleanLabel((x.getAttribute('aria-label') || '') + ' ' + (x.innerText || x.textContent || x.value || ''));
+          return extSubmitExactRe.test(xt) || extSubmitLooseRe.test(xt);
+        });
+        if (maybeDis) {
+          try { if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); } catch (e) {}
+          for (var edw = 0; edw < 4; edw++) {
+            await sleep(300);
+            if (!maybeDis.disabled && maybeDis.getAttribute('aria-disabled') !== 'true') {
+              return maybeDis;
+            }
+          }
+        }
+        return null;
+      }
+
+      var submitBtn = await findExtSubmitButton(container);
+      var nextBtn = findExtButton(container, extNextExactRe, false, false) ||
+        findExtButton(document, extNextExactRe, false, false);
 
       // Prioritize final Submit whenever Submit is present (never let a stray Next/Review button skip Submit!)
       if (submitBtn) {
@@ -2816,17 +3129,14 @@ export function buildAutoFillExternalCareerScript(options: {
           return;
         }
 
-        // Click Submit (and if Greenhouse/ATS reveals an OTP security code or missed required field, handle it and click Submit again!)
+        // Click Submit up to 3 times — if Greenhouse/ATS reveals an OTP security code or missed radio/field, solve it and re-click Submit!
         var confirmed = false;
-        for (var extSubTry = 1; extSubTry <= 2; extSubTry++) {
-          var liveSubmit = findExtButton(container, extSubmitExactRe, true) ||
-            findExtButton(container, extSubmitLooseRe, true) ||
-            findExtButton(document, extSubmitLooseRe, true) ||
-            submitBtn;
+        for (var extSubTry = 1; extSubTry <= 3; extSubTry++) {
+          var liveSubmit = (await findExtSubmitButton(container)) || submitBtn;
           if (!liveSubmit) break;
           post({ type: 'SCRIPT_PROGRESS', message: 'جاري الضغط على زر إرسال الطلب (Submit) في موقع الشركة...' });
           dbg('submit.click', { external: true, attempt: extSubTry, btnText: cleanLabel(liveSubmit.innerText || liveSubmit.value || '').slice(0, 40) });
-          await humanPause(550, 1000);
+          await humanPause(550, 950);
           await humanTap(liveSubmit);
 
           for (var cw = 0; cw < 16; cw++) {
@@ -2843,20 +3153,20 @@ export function buildAutoFillExternalCareerScript(options: {
               confirmed = true;
               break;
             }
-            if (extSubTry === 1 && cw >= 4 && (findEmptyOtpInputs(document).length > 0)) {
+            if (extSubTry < 3 && cw >= 4 && (findEmptyOtpInputs(document).length > 0)) {
               break;
             }
           }
           if (confirmed) break;
 
-          // If an OTP / Security Code box appeared after clicking Submit, wait for the user's iOS keyboard code and re-click Submit!
-          if (extSubTry === 1 && findEmptyOtpInputs(document).length > 0) {
+          // If an OTP / Security Code box appeared after clicking Submit, focus/tap it for iOS keyboard AutoFill and re-click Submit!
+          if (extSubTry < 3 && findEmptyOtpInputs(document).length > 0) {
             var otpEntered = await waitForOtpEntry(document);
             if (otpEntered) continue;
           }
 
-          // If a missed required field (e.g. radio/combobox) surfaced after clicking Submit, fill it and retry Submit once!
-          if (extSubTry === 1 && AI_ENABLED) {
+          // If a missed required field (e.g. Yes/No radio or combobox) surfaced after clicking Submit, fill it and retry Submit!
+          if (extSubTry < 3 && AI_ENABLED) {
             var retryReq = scanUnansweredFields(pickBestFormContainer(), false);
             if (retryReq.length > 0) {
               post({ type: 'SCRIPT_PROGRESS', message: 'الوكيل الذكي يكمّل الحقول المتبقية ثم يضغط Submit مرة أخرى...' });

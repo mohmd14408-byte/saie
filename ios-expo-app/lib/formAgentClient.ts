@@ -135,6 +135,14 @@ function pickMatchingOption(
   return null;
 }
 
+function normalizeArabicText(raw: string): string {
+  return String(raw || '')
+    .replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069\u064b-\u065f\u0640]/g, '')
+    .replace(/[أإآٱ]/g, 'ا')
+    .replace(/ى/g, 'ي')
+    .toLowerCase();
+}
+
 /**
  * Fast, truthful, deterministic resolver for common HR/Saudi LinkedIn screening
  * questions directly grounded in the user's saved settings & fixed CV.
@@ -144,12 +152,12 @@ export function resolveKnownProfileField(
   field: FormQuestionField,
   settings: AppSettings
 ): FormQuestionAnswer | null {
-  const lbl = field.label.toLowerCase();
+  const lbl = normalizeArabicText(field.label);
   const opts = field.options ?? [];
 
   // Sensitive personal IDs not stored in app — never fabricate
   if (
-    /national id|iqama|هوية وطنية|رقم الهوية|الإقامة|passport|جواز السفر|iban|آيبان|حساب بنكي|password|كلمة المرور/.test(
+    /national id|iqama|هوية وطنية|رقم الهوية|الاقامة|passport|جواز السفر|iban|ايبان|حساب بنكي|password|كلمة المرور/.test(
       lbl
     )
   ) {
@@ -175,7 +183,7 @@ export function resolveKnownProfileField(
   }
 
   // Email
-  if (/email|البريد الإلكتروني|ايميل|إيميل/.test(lbl) && field.kind !== 'select') {
+  if (/email|البريد الالكتروني|ايميل/.test(lbl) && field.kind !== 'select') {
     if (settings.email.trim()) {
       return { id: field.id, canAnswer: true, value: settings.email.trim() };
     }
@@ -189,7 +197,7 @@ export function resolveKnownProfileField(
 
   // LinkedIn Profile URL
   if (
-    /linkedin|لنكد\s*إن|لينكد\s*إن|لينكدإن|رابط\s+حساب/.test(lbl) &&
+    /linkedin|لنكد\s*ان|لينكد\s*ان|لينكدان|رابط\s+حساب/.test(lbl) &&
     !/github|جيت\s*هب|قيت\s*هب/.test(lbl) &&
     (field.kind === 'text' || field.kind === 'textarea')
   ) {
@@ -212,7 +220,7 @@ export function resolveKnownProfileField(
 
   // How did you hear about this role? (always LinkedIn when coming from LinkedIn)
   if (
-    /how did you hear|where did you (?:hear|find|learn)|referral source|source of application|كيف سمعت|من أين عرفت|مصدر التقديم/.test(
+    /how did you hear|where did you (?:hear|find|learn)|referral source|source of application|كيف سمعت|من اين عرفت|مصدر التقديم/.test(
       lbl
     )
   ) {
@@ -293,7 +301,7 @@ export function resolveKnownProfileField(
     /^(?:total|overall|general)\s+(?:work\s+|professional\s+)?experience(?:\s+in\s+years)?$/i.test(
       normalizedExpLabel
     ) ||
-    /^(?:كم\s+)?(?:إجمالي\s+|اجمالي\s+|عدد\s+)?(?:سنوات|سنة|سنين)\s+(?:ال)?خبرة(?:\s+(?:العملية|المهنية|الكلية|العامة|الإجمالية|الاجمالية))?(?:\s+(?:لديك|عندك))?$/.test(
+    /^(?:كم\s+)?(?:اجمالي\s+|عدد\s+)?(?:سنوات|سنة|سنين)\s+(?:ال)?خبرة(?:\s+(?:العملية|المهنية|الكلية|العامة|الاجمالية))?(?:\s+(?:لديك|عندك))?$/.test(
       normalizedExpLabel
     );
 
@@ -329,10 +337,10 @@ export function resolveKnownProfileField(
   }
 
   // Notice period / Availability
-  if (/notice period|when can you start|immediately|فترة الإشعار|متى يمكنك|المباشرة|البدء/.test(lbl)) {
+  if (/notice period|when can you start|immediately|فترة الاشعار|متي يمكنك|المباشرة|البدء|متاح للعمل/.test(lbl)) {
     if (field.kind === 'select' || field.kind === 'radio') {
       const matched = pickMatchingOption(opts, [
-        /immediate|\bnow\b|^0(\s|$)|^yes|^نعم|فوري|مباشرة|فوراً/i,
+        /immediate|\bnow\b|^0(\s|$)|^yes|^نعم|فوري|مباشرة|فورا/i,
       ]);
       if (matched) return { id: field.id, canAnswer: true, value: matched };
       return null;
@@ -351,7 +359,7 @@ export function resolveKnownProfileField(
 
   // Country (Greenhouse/Lever/Workday Country dropdown or combobox)
   if (
-    /\bcountry\b|country\/region|الدولة|البلد|بلد الإقامة/.test(lbl) &&
+    /\bcountry\b|country\/region|الدولة|البلد|بلد الاقامة/.test(lbl) &&
     !/nationality|الجنسية/.test(lbl)
   ) {
     if (field.kind === 'select' || field.kind === 'radio') {
@@ -380,7 +388,7 @@ export function resolveKnownProfileField(
   }
 
   // City / Location / Commute / Onsite (supports text, combobox autocomplete, and select)
-  if (/city|location|المدينة|مقر السكن|أين تسكن|تعيش/.test(lbl)) {
+  if (/city|location|المدينة|مقر السكن|اين تسكن|تعيش/.test(lbl)) {
     if (field.kind === 'select' || field.kind === 'radio') {
       const matched = pickMatchingOption(opts, [/riyadh|الرياض/i, /saudi|السعودية/i]);
       if (matched) return { id: field.id, canAnswer: true, value: matched };
@@ -522,9 +530,9 @@ export function resolveKnownProfileField(
     }
   }
 
-  // Recent Employer / Company from CV (when explicitly asked)
+  // Recent Employer / Company & Job Title from CV (when explicitly asked)
   if (
-    /(?:current|last|most recent|previous)\s+(?:company|employer|organization)|الشركة الحالية|جهة العمل السابقة|آخر جهة عمل/.test(
+    /(?:current|last|most recent|previous)\s+(?:company|employer|organization)|الشركة الحالية|جهة العمل السابقة|اخر جهة عمل/.test(
       lbl
     ) &&
     field.kind === 'text'
@@ -538,16 +546,48 @@ export function resolveKnownProfileField(
     };
   }
 
+  if (
+    /(?:current|last|most recent|previous)\s+(?:job\s+)?(?:title|role|position)|المسمي الوظيفي السابق|المسمي الوظيفي الحالي|اخر مسمي وظيفي/.test(
+      lbl
+    ) &&
+    field.kind === 'text'
+  ) {
+    return {
+      id: field.id,
+      canAnswer: true,
+      value: isArabicLabel ? 'مساعد موارد بشرية' : 'HR Assistant',
+    };
+  }
+
+  // CIPD / Certifications
+  if (/\bcipd\b|شهادة مهنية|شهادات مهنية|certifications?/.test(lbl)) {
+    if (field.kind === 'text' || field.kind === 'textarea') {
+      return {
+        id: field.id,
+        canAnswer: true,
+        value: isArabicLabel
+          ? 'CIPD Level 3 في الموارد البشرية (قيد الدراسة)'
+          : 'CIPD Level 3 Foundation Certificate in People Practice (In Progress)',
+      };
+    }
+    if (field.kind === 'radio' || field.kind === 'select') {
+      const matched = pickMatchingOption(opts, [/^yes\b|^نعم(\s|$|،)/i]);
+      if (matched && /\bcipd\b/.test(lbl)) {
+        return { id: field.id, canAnswer: true, value: matched };
+      }
+    }
+  }
+
   // Standard HR compliance / eligibility Yes/No radio or select questions
   if (field.kind === 'radio' || field.kind === 'select') {
     // 18+ / legal working age
-    if (/18 years|at least 18|legal age|عمرك.*18|أكبر من 18/.test(lbl)) {
+    if (/18 years|at least 18|legal age|عمرك.*18|اكبر من 18/.test(lbl)) {
       const matched = pickMatchingOption(opts, [/^yes\b|^نعم(\s|$|،)/i]);
       if (matched) return { id: field.id, canAnswer: true, value: matched };
     }
     // Previously employed / relatives at company / conflict of interest
     if (
-      /previously worked|worked for .* before|former employee|relatives working|family member.*working|conflict of interest|سبق.*العمل|أقارب يعملون|تعارض مصالح/.test(
+      /previously worked|worked for .* before|former employee|relatives working|family member.*working|conflict of interest|سبق.*العمل|اقارب يعملون|تعارض مصالح/.test(
         lbl
       )
     ) {
@@ -559,9 +599,9 @@ export function resolveKnownProfileField(
       const matched = pickMatchingOption(opts, [/^male\b|^ذكر(\s|$)/i]);
       if (matched) return { id: field.id, canAnswer: true, value: matched };
     }
-    // Full-time / Immediate start Yes/No
+    // Full-time / Immediate start / Shifts / Background check Yes/No
     if (
-      /full[- ]?time|available immediately|start immediately|الدوام الكامل|المباشرة الفورية/.test(
+      /full[- ]?time|available immediately|start immediately|background check|work.*shifts|الدوام الكامل|المباشرة الفورية|فحص امني|فحص الخلفية|متاح للعمل/.test(
         lbl
       )
     ) {
@@ -579,7 +619,7 @@ export function resolveKnownProfileField(
       !/\b(?:sap|oracle|python|java|sql|workday admin|5\+|6\+|7\+|8\+|10\+|senior|director|managerial)\b/i.test(
         lbl
       ) &&
-      /(?:experience|proficient|familiar|knowledge|skilled|background|خبرة|إلمام|إجادة).*(?:human resources|\bhr\b|hr operations|recruitment|onboarding|talent acquisition|hris|excel|ms office|microsoft office|ms word|google workspace|administrative|records management|الموارد البشرية|التوظيف|تهيئة الموظفين|إكسل|اكسل|أوفيس|الشؤون الإدارية)/i.test(
+      /(?:experience|proficient|familiar|knowledge|skilled|background|comfortable|able to|willing|خبرة|المام|اجادة|تتقن|تجيد|مستعد|لديك|هل انت|هل لديك).*(?:human resources|\bhr\b|hr operations|recruitment|onboarding|talent acquisition|hris|excel|ms office|microsoft office|ms word|google workspace|administrative|records management|saudi labor|labor law|gosi|qiwa|mudad|riyadh|saudi|الموارد البشرية|التوظيف|تهيئة الموظفين|اكسل|اوفيس|الشؤون الادارية|نظام العمل السعودي|الرياض|السعودية|سعودي)/i.test(
         lbl
       )
     ) {
@@ -591,7 +631,7 @@ export function resolveKnownProfileField(
   // Consent / Privacy / Accuracy checkboxes
   if (
     field.kind === 'checkbox' &&
-    /agree|consent|privacy|terms|confirm|accurate|acknowledge|certify|أوافق|الخصوصية|صحة البيانات|أقر/.test(lbl)
+    /agree|consent|privacy|terms|confirm|accurate|acknowledge|certify|اوافق|الخصوصية|صحة البيانات|اقر/.test(lbl)
   ) {
     return { id: field.id, canAnswer: true, value: 'true' };
   }
@@ -715,15 +755,21 @@ export async function answerFormQuestionsWithAgent(params: {
       });
     }
 
-    // Any field still unanswered gets a clean manual_required reason
+    // Any field still unanswered by Gemini gets a truthful CV-grounded fallback check before giving up
     for (const f of remainingForAi) {
-      if (!resolvedMap.has(f.id)) {
-        resolvedMap.set(f.id, {
-          id: f.id,
-          canAnswer: false,
-          value: '',
-          skipReason: `لم يتأكد الوكيل من إجابة السؤال: ${f.label.slice(0, 60)}`,
-        });
+      const existing = resolvedMap.get(f.id);
+      if (!existing || !existing.canAnswer) {
+        const cvRescue = resolveOfflineCvFallback(f, jobTitle, company);
+        if (cvRescue && cvRescue.canAnswer) {
+          resolvedMap.set(f.id, cvRescue);
+        } else if (!existing) {
+          resolvedMap.set(f.id, {
+            id: f.id,
+            canAnswer: false,
+            value: '',
+            skipReason: `لم يتأكد الوكيل من إجابة السؤال: ${f.label.slice(0, 60)}`,
+          });
+        }
       }
     }
 
@@ -733,8 +779,8 @@ export async function answerFormQuestionsWithAgent(params: {
     };
   } catch (error) {
     debugLog('agent', 'FAILED', { error: String(error), ms: Date.now() - startedAt });
-    // Graceful fallback: use truthful CV-grounded local responses for standard motivation/fit questions
-    // when the remote Gemini server is temporarily unreachable, and leave unknown fields for the user.
+    // Graceful fallback: use truthful CV-grounded local responses directly from FIXED_CV_SUMMARY
+    // whenever the remote Gemini server is unreachable (e.g. cookie-gated preview URL or offline).
     for (const f of remainingForAi) {
       const offlineAns = resolveOfflineCvFallback(f, jobTitle, company);
       if (offlineAns) {
@@ -752,37 +798,75 @@ export async function answerFormQuestionsWithAgent(params: {
     return {
       answers: fields.map((f) => resolvedMap.get(f.id)!),
       source: 'local',
-      errorNote: 'تعذر الوصول إلى خادم الوكيل الذكي مؤقتاً — تم استخدام الإجابات الثابتة وملخص السيرة.',
+      errorNote: 'يعمل الوكيل بملخص سيرتك الذاتية محلياً (لإجابات Gemini الحية انشر التطبيق وضع الرابط العام في الإعدادات).',
     };
   }
 }
 
 /**
- * Truthful, strictly CV-grounded offline fallback used ONLY when the remote Gemini
- * server cannot be reached. Covers common open-ended motivation / role-fit questions
- * using Mohammed's actual degree, experience, and skills from FIXED_CV_SUMMARY.
+ * Truthful, strictly CV-grounded offline fallback backed by FIXED_CV_SUMMARY.
+ * Used whenever the remote Gemini server cannot be reached or leaves a CV-answerable field blank.
+ * Covers Yes/No screening questions, truthful skill years, and open-ended motivation/fit/experience prompts.
  */
 export function resolveOfflineCvFallback(
   field: FormQuestionField,
   jobTitle: string,
   company: string
 ): FormQuestionAnswer | null {
-  const lbl = field.label.toLowerCase();
+  const lbl = normalizeArabicText(field.label);
   const isArabic = /[\u0600-\u06FF]/.test(field.label);
   const opts = field.options ?? [];
 
-  // Truthful Yes/No offline fallback for clearly unsupported degrees/tools/seniority
+  // Never fabricate sensitive IDs or current/previous salary even in offline fallback
+  if (
+    /national id|iqama|هوية وطنية|رقم الهوية|الاقامة|passport|جواز السفر|iban|ايبان|حساب بنكي|password|كلمة المرور|current salary|previous salary|last salary|الراتب الحالي|الراتب السابق/.test(
+      lbl
+    )
+  ) {
+    return null;
+  }
+
+  // 1. Truthful Yes/No & Select offline fallback strictly grounded in FIXED_CV_SUMMARY
   if ((field.kind === 'radio' || field.kind === 'select') && opts.length > 0) {
+    const yesOpt = pickMatchingOption(opts, [/^yes\b|^نعم(\s|$|،)/i]);
     const noOpt = pickMatchingOption(opts, [/^no\b|^لا(\s|$|،)/i]);
+
+    // Clearly unsupported degrees, specialized tools, licenses, or high seniority -> truthful "No"
     if (
       noOpt &&
-      /master|mba|phd|ph\.d|doctorate|diploma|ماجستير|دكتوراه|دبلوم|\bsap\b|\boracle\b|\bpython\b|\bjava\b|\bc\+\+\b|\bkubernetes\b|medical license|nursing|5\+\s*years|6\+\s*years|7\+\s*years|8\+\s*years|10\+\s*years/.test(
+      /master|mba|phd|ph\.d|doctorate|diploma|ماجستير|دكتوراه|دبلوم|\bsap\b|\boracle\b|\bpython\b|\bjava\b|\bc\+\+\b|\bsql\b|\bkubernetes\b|\bsocpa\b|\bcpa\b|\bpmp\b|medical license|nursing|engineering degree|4\+\s*years|5\+\s*years|6\+\s*years|7\+\s*years|8\+\s*years|10\+\s*years|managerial|director|سنة.*(5|6|7|8|10)|اكثر من (4|5|6) سنوات/.test(
         lbl
       )
     ) {
       return { id: field.id, canAnswer: true, value: noOpt };
     }
+
+    // Clearly supported CV facts (HR, Recruitment, Onboarding, Excel, Word, HRIS, Google Workspace, Admin, Riyadh, Saudi, Bachelor's, Arabic, English, Immediate, Full-time, CIPD) -> truthful "Yes"
+    if (
+      yesOpt &&
+      /human resources|\bhr\b|hr operations|recruitment|onboarding|talent acquisition|hris|excel|ms office|microsoft office|ms word|google workspace|administrative|records management|reporting|communication|teamwork|customer service|bachelor|majmaah|cipd|riyadh|saudi|ksa|arabic|english|immediate|full[- ]?time|onsite|on-site|hybrid|commute|relocate|work in saudi|authorized|eligible|legal|18|الموارد البشرية|التوظيف|تهيئة الموظفين|اكسل|اوفيس|وورد|الشؤون الادارية|بكالوريوس|المجمعة|الرياض|السعودية|سعودي|العربية|الانجليزية|فوري|دوام كامل|حضوري/.test(
+        lbl
+      )
+    ) {
+      return { id: field.id, canAnswer: true, value: yesOpt };
+    }
     return null;
+  }
+
+  // 2. Truthful numeric years fallback strictly grounded in CV (1 yr HR Assistant, 2 yrs total HR/Admin/Research, 0 for unsupported tools)
+  if (field.kind === 'number' || (field.kind === 'text' && /how many years|years of|كم سنة|عدد سنوات/.test(lbl))) {
+    if (/\b(?:sap|oracle|python|java|sql|c\+\+|kubernetes|workday|salesforce|autocad|revit)\b/.test(lbl)) {
+      return { id: field.id, canAnswer: true, value: '0' };
+    }
+    if (/human resources|\bhr\b|recruitment|onboarding|hris|hr operations|الموارد البشرية|التوظيف|تهيئة/.test(lbl)) {
+      return { id: field.id, canAnswer: true, value: '1' };
+    }
+    if (/excel|word|office|google workspace|admin|administrative|coordination|records|reporting|اكسل|وورد|اوفيس|ادار|تنسيق/.test(lbl)) {
+      return { id: field.id, canAnswer: true, value: '2' };
+    }
+    if (/years?\s+of\s+experience|سنوات\s+الخبرة|عدد\s+سنوات/.test(lbl)) {
+      return { id: field.id, canAnswer: true, value: '2' };
+    }
   }
 
   if (field.kind !== 'textarea' && field.kind !== 'text') return null;
@@ -810,13 +894,25 @@ export function resolveOfflineCvFallback(
 
   // Good fit / Why hire / Tell us about yourself / Cover letter / Strengths / Additional info
   if (
-    /good fit|right fit|great fit|why\s+(?:should\s+we\s+)?hire|why\s+you\b|about\s+yourself|introduce\s+yourself|cover\s+letter|your\s+background|qualifications|strengths|additional information|anything else|summary|لماذا\s+ترى\s+نفسك|حدثنا\s+عن\s+نفسك|نبذة\s+عنك|رسالة\s+تغطية|مؤهلاتك|معلومات إضافية/.test(
+    /good fit|right fit|great fit|why\s+(?:should\s+we\s+)?hire|why\s+you\b|about\s+yourself|introduce\s+yourself|cover\s+letter|your\s+background|qualifications|strengths|additional information|anything else|summary|لماذا\s+تري\s+نفسك|حدثنا\s+عن\s+نفسك|نبذة\s+عنك|رسالة\s+تغطية|مؤهلاتك|معلومات اضافية|نقاط القوة/.test(
       lbl
     )
   ) {
     const text = isArabic
       ? `أحمل بكالوريوس الموارد البشرية من جامعة المجمعة وأدرس حالياً شهادة CIPD Level 3، ولدي خبرة عملية كمساعد موارد بشرية في الرياض في التوظيف، تهيئة الموظفين، إدارة السجلات، وأنظمة HRIS وExcel، مما يؤهلني لدعم الفريق بفعالية في هذا الدور.`
       : `I hold a Bachelor's degree in Human Resources from Majmaah University and am currently pursuing CIPD Level 3 in People Practice. With practical HR Assistant experience in Riyadh covering recruitment, onboarding, HR operations, HRIS, and Excel reporting, I can add immediate value to ${cleanRole}.`;
+    return { id: field.id, canAnswer: true, value: text };
+  }
+
+  // Experience / Achievements / Responsibilities / Career Goals open-ended prompts
+  if (
+    /describe your|relevant experience|hr experience|achievements|responsibilities|career goals|expectations|what makes you|اشرح خبرتك|خبرتك العملية|اهم انجازاتك|اهدافك المهنية|مسؤولياتك|نبذة عن خبرتك/.test(
+      lbl
+    )
+  ) {
+    const text = isArabic
+      ? `عملت كمساعد موارد بشرية في شركة أمار الغذائية (دومينوز) بالرياض في عمليات التوظيف وتهيئة الموظفين وإدارة السجلات والتقارير باستخدام HRIS وExcel، كما عملت كباحث اجتماعي في جمعية البر الخيرية بالزلفي ومنسق إداري ومالي في الرياض، وأحمل بكالوريوس الموارد البشرية من جامعة المجمعة.`
+      : `I worked as an HR Assistant at Amar Food Company (Domino's) in Riyadh supporting recruitment, onboarding, HR operations, records management, and HRIS/Excel reporting, alongside experience as a Social Researcher at Al-Birr Charity Association and Administrative & Financial Coordinator. I hold a Bachelor's degree in Human Resources from Majmaah University and am currently completing CIPD Level 3.`;
     return { id: field.id, canAnswer: true, value: text };
   }
 
