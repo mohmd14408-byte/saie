@@ -138,10 +138,14 @@ export default function LinkedInScreen() {
     currentJobTitle,
     countdownSeconds,
     isFillingManualForm,
+    pausedJob,
     registerWebViewDriver,
     handleWebViewMessage,
     handleWebViewLoadEnd,
+    handleContentProcessTerminated,
     startBatch,
+    retryPausedJob,
+    skipPausedJob,
     fillCurrentPageWithAi,
     stopBatch,
   } = useRunContext();
@@ -149,6 +153,7 @@ export default function LinkedInScreen() {
   const isRunning =
     phase === 'searching' ||
     phase === 'processing' ||
+    phase === 'paused_manual' ||
     phase === 'waiting_delay';
 
   /**
@@ -300,7 +305,33 @@ export default function LinkedInScreen() {
           <SessionStatusBar state={sessionState} />
         )}
 
-        {(isRunning || isFillingManualForm || Boolean(statusMessage)) && (
+        {pausedJob ? (
+          <View style={styles.pausedBar}>
+            <View style={styles.pausedTextWrap}>
+              <Text style={styles.pausedTitle} numberOfLines={1}>
+                توقف مؤقت: {pausedJob.title}
+              </Text>
+              <Text style={styles.pausedReason} numberOfLines={3}>
+                {pausedJob.errorCode ? `[${pausedJob.errorCode}] ` : ''}
+                {pausedJob.reason}
+                {pausedJob.questionLabel && !pausedJob.reason.includes(pausedJob.questionLabel)
+                  ? ` — السؤال: «${pausedJob.questionLabel}»`
+                  : ''}
+              </Text>
+            </View>
+            <View style={styles.pausedActionsRow}>
+              <Pressable onPress={retryPausedJob} style={styles.retryPausedButton}>
+                <Text style={styles.retryPausedButtonText}>إعادة المحاولة</Text>
+              </Pressable>
+              <Pressable onPress={skipPausedJob} style={styles.skipPausedButton}>
+                <Text style={styles.skipPausedButtonText}>تخطي الوظيفة</Text>
+              </Pressable>
+              <Pressable onPress={() => stopBatch()} style={styles.stopSmallButton}>
+                <Text style={styles.stopSmallText}>إيقاف</Text>
+              </Pressable>
+            </View>
+          </View>
+        ) : (isRunning || isFillingManualForm || Boolean(statusMessage)) ? (
           <View style={styles.runningBar}>
             <View style={styles.runningTextWrap}>
               {currentJobTitle ? (
@@ -323,7 +354,7 @@ export default function LinkedInScreen() {
               </Pressable>
             )}
           </View>
-        )}
+        ) : null}
 
         <View style={styles.actionsRow}>
           {sessionState === 'authenticated' && !isRunning && (
@@ -415,7 +446,9 @@ export default function LinkedInScreen() {
           domStorageEnabled={true}
           incognito={false}
           setSupportMultipleWindows={false}
-          allowsBackForwardNavigationGestures={true}
+          pullToRefreshEnabled={false}
+          bounces={false}
+          allowsBackForwardNavigationGestures={!isRunning && !pausedJob}
           keyboardDisplayRequiresUserAction={false}
           startInLoadingState={true}
           onNavigationStateChange={handleNavigationChange}
@@ -445,8 +478,8 @@ export default function LinkedInScreen() {
           onError={(e) => debugLog('webview.error', e.nativeEvent.description)}
           onHttpError={(e) => debugLog('webview.http', String(e.nativeEvent.statusCode))}
           onContentProcessDidTerminate={() => {
-            debugLog('webview', 'content process terminated — reloading');
-            webViewRef.current?.reload();
+            // NEVER auto-reload or silently skip when iOS kills WKWebView WebContent process!
+            handleContentProcessTerminated();
           }}
           onMessage={(event) => {
             if (event.nativeEvent?.data) {
@@ -591,6 +624,59 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     color: '#065f46',
     textAlign: 'right',
+  },
+  pausedBar: {
+    gap: 8,
+    backgroundColor: '#fffbeb',
+    borderWidth: 1,
+    borderColor: '#fcd34d',
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
+  pausedTextWrap: {
+    gap: 3,
+  },
+  pausedTitle: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#92400e',
+    textAlign: 'right',
+  },
+  pausedReason: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: '#78350f',
+    textAlign: 'right',
+    lineHeight: 17,
+  },
+  pausedActionsRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    justifyContent: 'flex-end',
+  },
+  retryPausedButton: {
+    backgroundColor: '#059669',
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+  },
+  retryPausedButtonText: {
+    color: '#ffffff',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  skipPausedButton: {
+    backgroundColor: '#d97706',
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+  },
+  skipPausedButtonText: {
+    color: '#ffffff',
+    fontSize: 12,
+    fontWeight: '700',
   },
   stopSmallButton: {
     backgroundColor: '#be123c',

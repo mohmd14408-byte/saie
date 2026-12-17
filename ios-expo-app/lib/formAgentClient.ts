@@ -32,6 +32,9 @@ export interface FormAgentResult {
   answers: FormQuestionAnswer[];
   source: 'local' | 'gemini' | 'hybrid';
   errorNote?: string;
+  httpStatus?: number;
+  failedQuestionLabels?: string[];
+  remoteFailed?: boolean;
 }
 
 const DEFAULT_AGENT_ENDPOINT =
@@ -684,123 +687,209 @@ export async function answerFormQuestionsWithAgent(params: {
     debugLog('agent', 'WARNING: AI Studio preview URL, probably cookie-gated. Set aiAgentUrl in Settings or EXPO_PUBLIC_AI_AGENT_URL');
   }
 
-  try {
+  const requestPayload = JSON.stringify({
+    jobTitle,
+    company,
+    pageContext: (pageContext || '').slice(0, 1800),
+    cvSummary: FIXED_CV_SUMMARY,
+    userAnswers: {
+      firstName: settings.firstName,
+      lastName: settings.lastName,
+      city: settings.city,
+      yearsOfExperience: settings.yearsOfExperience,
+      expectedSalarySar: settings.expectedSalarySar,
+      noticePeriod: settings.noticePeriod,
+      nationality: settings.nationality,
+      englishLevel: settings.englishLevel,
+      phone: settings.phone,
+      email: settings.email,
+      linkedinUrl: settings.linkedinUrl,
+      githubUrl: settings.githubUrl,
+      extraNotes: settings.extraNotes,
+      willingToRelocate: settings.willingToRelocate,
+    },
+    fields: remainingForAi,
+  });
+
+  const MAX_ATTEMPTS = 2; // Initial attempt + 1 retry max
+  const TIMEOUT_MS = 15000;
+  let lastHttpStatus: number | undefined;
+  let lastErrorLabel = '';
+
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 30000);
+    const timeout = setTimeout(() => controller.abort(), TIMEOUT_MS);
+    try {
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: requestPayload,
+      });
 
-    const response = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal: controller.signal,
-      body: JSON.stringify({
-        jobTitle,
-        company,
-        pageContext: (pageContext || '').slice(0, 1800),
-        cvSummary: FIXED_CV_SUMMARY,
-        userAnswers: {
-          firstName: settings.firstName,
-          lastName: settings.lastName,
-          city: settings.city,
-          yearsOfExperience: settings.yearsOfExperience,
-          expectedSalarySar: settings.expectedSalarySar,
-          noticePeriod: settings.noticePeriod,
-          nationality: settings.nationality,
-          englishLevel: settings.englishLevel,
-          phone: settings.phone,
-          email: settings.email,
-          linkedinUrl: settings.linkedinUrl,
-          githubUrl: settings.githubUrl,
-          extraNotes: settings.extraNotes,
-          willingToRelocate: settings.willingToRelocate,
-        },
-        fields: remainingForAi,
-      }),
-    });
+      const contentType = response.headers.get('content-type') || '';
+      const raw = await response.text();
+      clearTimeout(timeout);
+      lastHttpStatus = response.status;
 
-    const contentType = response.headers.get('content-type') || '';
-    const raw = await response.text();
-    clearTimeout(timeout);
-    debugLog('agent', 'response', {
-      status: response.status,
-      contentType,
-      ms: Date.now() - startedAt,
-      finalPath: (response.url || '').split('?')[0].slice(-60),
-    });
+      debugLog('agent', 'response', {
+        attempt,
+        status: response.status,
+        contentType,
+        ms: Date.now() - startedAt,
+        finalPath: (response.url || '').split('?')[0].slice(-60),
+      });
 
-    if (!response.ok || !contentType.includes('json')) {
-      debugLog('agent', 'not a JSON API reply', raw.slice(0, 150));
-      throw new Error(`HTTP ${response.status} ${contentType}`);
-    }
+      if (!response.ok || !contentType.includes('json')) {
+        debugLog('agent', 'HTTP / non-JSON error', {
+          attempt,
+          status: response.status,
+          body: raw.slice(0, 180),
+        });
+        let serverErrMsg = '';
+        try {
+          const errObj = JSON.parse(raw) as { error?: string };
+          if (typeof errObj?.error === 'string') serverErrMsg = errObj.error;
+        } catch {
+          // non-JSON response body
+        }
+        lastErrorLabel =
+          response.status === 429
+            ? `خطأ 429 (تجاوز حد الطلبات)${serverErrMsg ? `: ${serverErrMsg}` : ''}`
+            : `خطأ HTTP ${response.status}${!contentType.includes('json') ? ' (استجابة غير JSON)' : ''}${serverErrMsg ? `: ${serverErrMsg}` : ''}`;
 
-    const data = JSON.parse(raw) as {
-      answers?: FormQuestionAnswer[];
-    };
+        if (attempt < MAX_ATTEMPTS && (response.status === 429 || response.status >= 500)) {
+          await new Promise((r) => setTimeout(r, 1200));
+          continue;
+        }
+        throw new Error(lastErrorLabel);
+      }
 
-    if (Array.isArray(data.answers)) {
+      let data: { answers?: FormQuestionAnswer[] };
+      try {
+        data = JSON.parse(raw) as { answers?: FormQuestionAnswer[] };
+      } catch {
+        lastErrorLabel = 'استجابة JSON غير صالحة من خادم الوكيل الذكي';
+        debugLog('agent', 'invalid JSON', { attempt, raw: raw.slice(0, 160) });
+        if (attempt < MAX_ATTEMPTS) {
+          await new Promise((r) => setTimeout(r, 800));
+          continue;
+        }
+        throw new Error(lastErrorLabel);
+      }
+
+      if (!data || !Array.isArray(data.answers)) {
+        lastErrorLabel = 'استجابة JSON ناقصة من خادم الوكيل الذكي (بدون مصفوفة answers)';
+        if (attempt < MAX_ATTEMPTS) {
+          await new Promise((r) => setTimeout(r, 800));
+          continue;
+        }
+        throw new Error(lastErrorLabel);
+      }
+
       for (const ans of data.answers) {
         if (ans && typeof ans.id === 'string') {
           resolvedMap.set(ans.id, ans);
         }
       }
-    }
 
-    const unanswered = fields.filter((f) => {
-      const ans = resolvedMap.get(f.id);
-      return !ans || !ans.canAnswer;
-    });
-    if (unanswered.length > 0) {
-      debugLog('agent', 'unanswered after Gemini', {
-        count: unanswered.length,
-        labels: unanswered.slice(0, 8).map((f) => f.label.slice(0, 60)),
+      const unanswered = fields.filter((f) => {
+        const ans = resolvedMap.get(f.id);
+        return !ans || !ans.canAnswer;
       });
-    }
-
-    // Any field still unanswered by Gemini gets a truthful CV-grounded fallback check before giving up
-    for (const f of remainingForAi) {
-      const existing = resolvedMap.get(f.id);
-      if (!existing || !existing.canAnswer) {
-        const cvRescue = resolveOfflineCvFallback(f, jobTitle, company);
-        if (cvRescue && cvRescue.canAnswer) {
-          resolvedMap.set(f.id, cvRescue);
-        } else if (!existing) {
-          resolvedMap.set(f.id, {
-            id: f.id,
-            canAnswer: false,
-            value: '',
-            skipReason: `لم يتأكد الوكيل من إجابة السؤال: ${f.label.slice(0, 60)}`,
-          });
-        }
-      }
-    }
-
-    return {
-      answers: fields.map((f) => resolvedMap.get(f.id)!),
-      source: resolvedMap.size === remainingForAi.length ? 'gemini' : 'hybrid',
-    };
-  } catch (error) {
-    debugLog('agent', 'FAILED', { error: String(error), ms: Date.now() - startedAt });
-    // Graceful fallback: use truthful CV-grounded local responses directly from FIXED_CV_SUMMARY
-    // whenever the remote Gemini server is unreachable (e.g. cookie-gated preview URL or offline).
-    for (const f of remainingForAi) {
-      const offlineAns = resolveOfflineCvFallback(f, jobTitle, company);
-      if (offlineAns) {
-        resolvedMap.set(f.id, offlineAns);
-      } else {
-        resolvedMap.set(f.id, {
-          id: f.id,
-          canAnswer: false,
-          value: '',
-          skipReason: `تعذر الاتصال بخادم الوكيل الذكي للإجابة على: ${f.label.slice(0, 60)}`,
+      if (unanswered.length > 0) {
+        debugLog('agent', 'unanswered after Gemini', {
+          count: unanswered.length,
+          labels: unanswered.slice(0, 8).map((f) => f.label.slice(0, 60)),
         });
       }
-    }
 
-    return {
-      answers: fields.map((f) => resolvedMap.get(f.id)!),
-      source: 'local',
-      errorNote: 'يعمل الوكيل بملخص سيرتك الذاتية محلياً (لإجابات Gemini الحية انشر التطبيق وضع الرابط العام في الإعدادات).',
-    };
+      // Any field still unanswered by Gemini gets a truthful CV-grounded fallback check before giving up
+      for (const f of remainingForAi) {
+        const existing = resolvedMap.get(f.id);
+        if (!existing || !existing.canAnswer) {
+          const cvRescue = resolveOfflineCvFallback(f, jobTitle, company);
+          if (cvRescue && cvRescue.canAnswer) {
+            resolvedMap.set(f.id, cvRescue);
+          } else if (!existing) {
+            resolvedMap.set(f.id, {
+              id: f.id,
+              canAnswer: false,
+              value: '',
+              skipReason: `لم يتأكد الوكيل من إجابة السؤال: ${f.label.slice(0, 80)}`,
+            });
+          }
+        }
+      }
+
+      return {
+        answers: fields.map((f) => resolvedMap.get(f.id)!),
+        source: resolvedMap.size === remainingForAi.length ? 'gemini' : 'hybrid',
+      };
+    } catch (error) {
+      clearTimeout(timeout);
+      const isAbort =
+        error instanceof Error &&
+        (error.name === 'AbortError' || /abort/i.test(error.message));
+      if (isAbort) {
+        lastErrorLabel = 'انتهت مهلة الوكيل الذكي (Timeout 15s)';
+      } else if (!lastErrorLabel) {
+        lastErrorLabel = error instanceof Error ? error.message : String(error);
+      }
+
+      debugLog('agent', `attempt ${attempt}/${MAX_ATTEMPTS} failed`, {
+        status: lastHttpStatus,
+        error: lastErrorLabel,
+        ms: Date.now() - startedAt,
+        questions: remainingForAi.slice(0, 5).map((f) => f.label.slice(0, 60)),
+      });
+
+      if (attempt < MAX_ATTEMPTS) {
+        await new Promise((r) => setTimeout(r, 1200));
+        continue;
+      }
+    }
   }
+
+  // All remote attempts failed: try truthful CV-grounded local fallback first,
+  // and preserve the EXACT error code & failing question labels for logging and pausing.
+  const failedQuestionLabels: string[] = [];
+  for (const f of remainingForAi) {
+    const offlineAns = resolveOfflineCvFallback(f, jobTitle, company);
+    if (offlineAns && offlineAns.canAnswer) {
+      resolvedMap.set(f.id, offlineAns);
+    } else {
+      failedQuestionLabels.push(f.label.slice(0, 80));
+      resolvedMap.set(f.id, {
+        id: f.id,
+        canAnswer: false,
+        value: '',
+        skipReason: `${lastErrorLabel || 'تعذر الاتصال بالوكيل الذكي'} — السؤال: ${f.label.slice(0, 80)}`,
+      });
+    }
+  }
+
+  const questionSummary =
+    failedQuestionLabels.length > 0
+      ? ` | السؤال: «${failedQuestionLabels[0]}»`
+      : '';
+  const detailedErrorNote = `فشل الوكيل الذكي (${lastErrorLabel || 'خطأ اتصال'})${questionSummary}`;
+
+  debugLog('agent', 'FAILED_FINAL', {
+    status: lastHttpStatus,
+    error: lastErrorLabel,
+    failedQuestions: failedQuestionLabels,
+    ms: Date.now() - startedAt,
+  });
+
+  return {
+    answers: fields.map((f) => resolvedMap.get(f.id)!),
+    source: 'local',
+    remoteFailed: true,
+    httpStatus: lastHttpStatus,
+    failedQuestionLabels,
+    errorNote: detailedErrorNote,
+  };
 }
 
 /**

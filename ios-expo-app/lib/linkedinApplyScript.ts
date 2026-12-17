@@ -63,7 +63,14 @@ export type ScriptBridgeMessage =
   | { type: 'JOBS_EXTRACTED'; jobs: DiscoveredJob[]; debugNote?: string }
   | { type: 'JOB_APPLIED'; reason: string; resolvedJobId?: string; externalUrl?: string }
   | { type: 'JOB_DRY_RUN_OK'; reason: string; resolvedJobId?: string; externalUrl?: string }
-  | { type: 'JOB_MANUAL_REQUIRED'; reason: string; resolvedJobId?: string; externalUrl?: string }
+  | {
+      type: 'JOB_MANUAL_REQUIRED';
+      reason: string;
+      resolvedJobId?: string;
+      externalUrl?: string;
+      questionLabel?: string;
+      errorCode?: string;
+    }
   | {
       type: 'JOB_EXTERNAL_APPLY';
       reason: string;
@@ -72,11 +79,26 @@ export type ScriptBridgeMessage =
       resolvedJobId?: string;
     }
   | { type: 'JOB_SKIPPED'; reason: string; resolvedJobId?: string }
-  | { type: 'JOB_FAILED'; reason: string; resolvedJobId?: string; externalUrl?: string }
+  | {
+      type: 'JOB_FAILED';
+      reason: string;
+      resolvedJobId?: string;
+      externalUrl?: string;
+      questionLabel?: string;
+      errorCode?: string;
+    }
   | { type: 'SECURITY_STOP'; reason: string }
   | { type: 'CAPTCHA_DETECTED'; url?: string; timestamp?: number }
   | { type: 'OTP_REQUIRED'; label?: string; runId?: string }
-  | { type: 'OTP_FILLED'; runId?: string };
+  | { type: 'OTP_FILLED'; runId?: string }
+  | {
+      type: 'ACTIVE_FORM_PROBE';
+      token: string;
+      hasOpenModal: boolean;
+      isExternalSite: boolean;
+      hasActiveForm: boolean;
+      href: string;
+    };
 
 /**
  * Builds LinkedIn Jobs search URL.
@@ -253,18 +275,169 @@ const SHARED_FORM_DOM_HELPERS = `
     return false;
   }
 
-  async function warmupHumanBehavior() {
-    if (window.__SAI_WARMED_UP__) return;
-    window.__SAI_WARMED_UP__ = true;
+  function getOpenEasyApplyModal() {
+    var modals = deepAll('.jobs-easy-apply-modal, [role="dialog"], dialog[open], [aria-modal="true"]', document);
+    for (var i = 0; i < modals.length; i++) {
+      var m = modals[i];
+      if (!isVisible(m)) continue;
+      if (
+        (m.classList && m.classList.contains('jobs-easy-apply-modal')) ||
+        m.querySelector('input, select, textarea, [role="radio"], [role="combobox"]') ||
+        /apply|submit|review|next|تقديم|تقدم|إرسال|التالي|مراجعة/i.test(cleanLabel(m.innerText || m.textContent || ''))
+      ) {
+        return m;
+      }
+    }
+    return null;
+  }
 
-    var scrolls = 2 + Math.floor(Math.random() * 3);
-    for (var i = 0; i < scrolls; i++) {
-      var dy = (Math.random() - 0.5) * 500;
-      try { window.scrollBy({ top: dy, behavior: 'smooth' }); } catch (e) {}
-      await sleep(350 + Math.random() * 600);
+  function findScrollableModalContainer(el, modal) {
+    if (!modal) return null;
+    try {
+      var explicit = modal.querySelector('.jobs-easy-apply-modal__content, .artdeco-modal__content');
+      if (explicit && explicit.scrollHeight > explicit.clientHeight + 4) {
+        return explicit;
+      }
+    } catch (e) {}
+
+    var cur = el;
+    while (cur && cur !== modal && cur !== document.body && cur !== document.documentElement) {
+      try {
+        var st = getComputedStyle(cur);
+        var ovY = st && st.overflowY;
+        if ((ovY === 'auto' || ovY === 'scroll' || ovY === 'overlay') && cur.scrollHeight > cur.clientHeight + 4) {
+          return cur;
+        }
+      } catch (e) {}
+      cur = cur.parentElement;
     }
 
-    var moves = 3 + Math.floor(Math.random() * 4);
+    try {
+      var modalSt = getComputedStyle(modal);
+      if (
+        modalSt &&
+        (modalSt.overflowY === 'auto' || modalSt.overflowY === 'scroll' || modalSt.overflowY === 'overlay') &&
+        modal.scrollHeight > modal.clientHeight + 4
+      ) {
+        return modal;
+      }
+      var allDesc = modal.querySelectorAll('div, section, form');
+      for (var d = 0; d < allDesc.length; d++) {
+        var node = allDesc[d];
+        var dSt = getComputedStyle(node);
+        if (
+          dSt &&
+          (dSt.overflowY === 'auto' || dSt.overflowY === 'scroll' || dSt.overflowY === 'overlay') &&
+          node.scrollHeight > node.clientHeight + 10
+        ) {
+          return node;
+        }
+      }
+    } catch (e) {}
+
+    return modal;
+  }
+
+  /**
+   * WKWebView-safe scrolling helper:
+   * - When an Easy Apply modal is open: NEVER calls window.scrollTo/scrollBy or animated smooth scrolling.
+   *   Adjusts ONLY the modal's internal scrollable container.scrollTop instantaneously, and ONLY if el is outside its visible frame.
+   * - Outside an Easy Apply modal: scrolls instantaneously ONLY if el is outside the visible viewport, then waits 150ms.
+   */
+  async function scrollInsideModalSafely(el) {
+    if (!el) return;
+    var modal = getOpenEasyApplyModal();
+    if (modal) {
+      var scrollBox = findScrollableModalContainer(el, modal);
+      if (!scrollBox) return;
+      try {
+        var elRect = el.getBoundingClientRect();
+        var boxRect = scrollBox.getBoundingClientRect();
+        var topMargin = 20;
+        var bottomMargin = 24;
+        var isOutsideBox =
+          elRect.top < boxRect.top + topMargin ||
+          elRect.bottom > boxRect.bottom - bottomMargin;
+        if (isOutsideBox && scrollBox.scrollHeight > scrollBox.clientHeight + 4) {
+          var delta = (elRect.top - boxRect.top) - Math.max(24, (boxRect.height - elRect.height) * 0.35);
+          var nextTop = Math.max(0, Math.min(scrollBox.scrollHeight - scrollBox.clientHeight, Math.round(scrollBox.scrollTop + delta)));
+          if (Math.abs(nextTop - scrollBox.scrollTop) > 4) {
+            scrollBox.scrollTop = nextTop;
+            await sleep(150);
+          }
+        }
+      } catch (e) {}
+      return;
+    }
+
+    // Outside Easy Apply modal (job page or external company portal): instant scroll only if offscreen
+    try {
+      var r = el.getBoundingClientRect();
+      var vh = window.innerHeight || 852;
+      if (r.top < 40 || r.bottom > vh - 60) {
+        el.scrollIntoView({ behavior: 'auto', block: 'center' });
+        await sleep(150);
+      }
+    } catch (e) {}
+  }
+
+  /**
+   * Resets Easy Apply modal scroll to top on every new step, waits 300ms,
+   * and verifies the modal did not turn visually blank on iOS WKWebView.
+   */
+  async function resetModalScrollAndCheckBlank(modal) {
+    if (!modal) return { blank: false };
+    var scrollBox = findScrollableModalContainer(modal, modal) || modal;
+    try {
+      scrollBox.scrollTop = 0;
+    } catch (e) {}
+    await sleep(300);
+
+    function isModalVisuallyBlank() {
+      try {
+        var mRect = modal.getBoundingClientRect();
+        var bRect = scrollBox.getBoundingClientRect();
+        var txtLen = cleanLabel(deepText(modal)).length;
+        var hasControls = modal.querySelectorAll('input, select, textarea, button, [role="button"], [role="radio"]').length > 0;
+        if (mRect.height < 40 || bRect.height < 30 || scrollBox.scrollHeight < 30) return true;
+        if (txtLen === 0 && !hasControls) return true;
+        return false;
+      } catch (e) {
+        return false;
+      }
+    }
+
+    if (isModalVisuallyBlank()) {
+      dbg('modal.repaint_recover', { stepReset: true });
+      try {
+        var prevTransform = scrollBox.style.transform || '';
+        scrollBox.style.transform = 'translateZ(0)';
+        void scrollBox.offsetHeight;
+        await sleep(220);
+        scrollBox.style.transform = prevTransform;
+      } catch (e) {}
+      if (isModalVisuallyBlank()) {
+        dbg('modal.blank_confirmed', { scrollHeight: scrollBox.scrollHeight });
+        return { blank: true };
+      }
+    }
+    return { blank: false };
+  }
+
+  async function warmupHumanBehavior() {
+    if (window.__SAI_WARMED_UP__) return;
+    if (getOpenEasyApplyModal()) return;
+    window.__SAI_WARMED_UP__ = true;
+
+    var scrolls = 2 + Math.floor(Math.random() * 2);
+    for (var i = 0; i < scrolls; i++) {
+      if (getOpenEasyApplyModal()) return;
+      var dy = (Math.random() - 0.5) * 320;
+      try { window.scrollBy(0, dy); } catch (e) {}
+      await sleep(250 + Math.random() * 350);
+    }
+
+    var moves = 2 + Math.floor(Math.random() * 3);
     for (var j = 0; j < moves; j++) {
       var x = 50 + Math.random() * Math.max(100, (window.innerWidth || 393) - 100);
       var y = 50 + Math.random() * Math.max(100, (window.innerHeight || 852) - 100);
@@ -275,10 +448,10 @@ const SHARED_FORM_DOM_HELPERS = `
           }));
         }
       } catch (e) {}
-      await sleep(150 + Math.random() * 250);
+      await sleep(120 + Math.random() * 180);
     }
 
-    await sleep(500 + Math.random() * 800);
+    await sleep(300);
   }
 
   function requestNativeTap(cx, cy) {
@@ -332,12 +505,8 @@ const SHARED_FORM_DOM_HELPERS = `
     var rect = el.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) return false;
 
-    try {
-      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    } catch (e) {
-      try { el.scrollIntoView(true); } catch (e2) {}
-    }
-    await sleep(450 + Math.random() * 650);
+    await scrollInsideModalSafely(el);
+    await sleep(160 + Math.random() * 140);
 
     rect = el.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) return false;
@@ -505,7 +674,7 @@ const SHARED_FORM_DOM_HELPERS = `
     if (!el || !value) return false;
     try {
       post({ type: 'SCRIPT_HEARTBEAT' });
-      try { el.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) {}
+      await scrollInsideModalSafely(el);
       await sleep(120 + Math.random() * 80);
       // React-Select v5 (Greenhouse Country / Location) often requires clicking .select__control wrapper to open the menu
       var selectShell = el.closest && el.closest('.select__control, [class*="select__control" i], [class*="select-shell" i]');
@@ -580,7 +749,7 @@ const SHARED_FORM_DOM_HELPERS = `
       }
 
       try {
-        target.scrollIntoView({ block: 'center' });
+        await scrollInsideModalSafely(target);
         await sleep(80 + Math.random() * 60);
         // React-Select listens to mousedown on options before click
         try { target.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true })); } catch (e) {}
@@ -714,7 +883,7 @@ const SHARED_FORM_DOM_HELPERS = `
   }
 
   async function humanFillInput(el, value) {
-    try { el.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) {}
+    await scrollInsideModalSafely(el);
     await humanPause(90, 170);
     try { el.focus({ preventScroll: true }); } catch (e) { try { el.focus(); } catch (e2) {} }
     await humanPause(60, 130);
@@ -827,8 +996,8 @@ const SHARED_FORM_DOM_HELPERS = `
     var firstBox = otpBoxes[0];
     var otpLabel = labelForControl(scope || document, firstBox) || 'رمز التحقق (OTP)';
     dbg('otp.wait_start', { boxes: otpBoxes.length, label: otpLabel.slice(0, 60) });
+    await scrollInsideModalSafely(firstBox);
     try {
-      firstBox.scrollIntoView({ behavior: 'smooth', block: 'center' });
       firstBox.style.outline = '3px solid #f59e0b';
       firstBox.style.boxShadow = '0 0 0 6px rgba(245,158,11,0.25)';
     } catch (e) {}
@@ -1361,6 +1530,11 @@ const SHARED_FORM_DOM_HELPERS = `
 
     var filledCount = 0;
     var unanswerableReason = null;
+    var failedQuestionLabel = null;
+
+    async function paceBetweenQuestions() {
+      await sleep(250 + Math.floor(Math.random() * 150));
+    }
 
     for (var j = 0; j < fields.length; j++) {
       post({ type: 'SCRIPT_HEARTBEAT' });
@@ -1368,7 +1542,8 @@ const SHARED_FORM_DOM_HELPERS = `
       var ans = answerMap[f.id];
       if (!ans || !ans.canAnswer) {
         if (f.required && !unanswerableReason) {
-          unanswerableReason = (ans && ans.skipReason) || ('سؤال يحتاج تدخلك: ' + f.label.slice(0, 70));
+          unanswerableReason = (ans && ans.skipReason) || ('سؤال يحتاج تدخلك: ' + f.label.slice(0, 80));
+          failedQuestionLabel = f.label.slice(0, 100);
         }
         continue;
       }
@@ -1386,13 +1561,16 @@ const SHARED_FORM_DOM_HELPERS = `
         if (comboOk) {
           el.dataset.saiFilled = '1';
           filledCount += 1;
+          await paceBetweenQuestions();
         } else if (f.required && !unanswerableReason) {
-          unanswerableReason = 'لم يتطابق خيار القائمة للسؤال: ' + f.label.slice(0, 70);
+          unanswerableReason = 'لم يتطابق خيار القائمة للسؤال: ' + f.label.slice(0, 80);
+          failedQuestionLabel = f.label.slice(0, 100);
         }
         continue;
       }
 
       if (f.kind === 'select') {
+        await scrollInsideModalSafely(el);
         var targetLower = String(ans.value || '').trim().toLowerCase();
         var opt = Array.prototype.slice.call(el.options || []).find(function(o) {
           return (o.textContent || '').trim().toLowerCase() === targetLower ||
@@ -1406,10 +1584,11 @@ const SHARED_FORM_DOM_HELPERS = `
           el.dispatchEvent(new Event('change', { bubbles: true }));
           el.dispatchEvent(new Event('input', { bubbles: true }));
           el.dataset.saiFilled = '1';
-          await humanPause(120, 220);
           filledCount += 1;
+          await paceBetweenQuestions();
         } else if (f.required && !unanswerableReason) {
-          unanswerableReason = 'لم يتطابق خيار القائمة للسؤال: ' + f.label.slice(0, 70);
+          unanswerableReason = 'لم يتطابق خيار القائمة للسؤال: ' + f.label.slice(0, 80);
+          failedQuestionLabel = f.label.slice(0, 100);
         }
         continue;
       }
@@ -1420,6 +1599,7 @@ const SHARED_FORM_DOM_HELPERS = `
           : String(ans.value || '');
         if (!cleanVal) continue;
         if (el.isContentEditable) {
+          await scrollInsideModalSafely(el);
           el.textContent = cleanVal;
           el.dispatchEvent(new Event('input', { bubbles: true }));
         } else {
@@ -1427,6 +1607,7 @@ const SHARED_FORM_DOM_HELPERS = `
         }
         el.dataset.saiFilled = '1';
         filledCount += 1;
+        await paceBetweenQuestions();
         continue;
       }
 
@@ -1505,6 +1686,7 @@ const SHARED_FORM_DOM_HELPERS = `
           }
           el.dataset.saiFilled = '1';
           filledCount += 1;
+          await paceBetweenQuestions();
         } else if (toggleBtns.length > 0) {
           var chosenToggle = null;
           for (var tb = 0; tb < toggleBtns.length; tb++) {
@@ -1518,8 +1700,10 @@ const SHARED_FORM_DOM_HELPERS = `
             await humanTap(chosenToggle);
             el.dataset.saiFilled = '1';
             filledCount += 1;
+            await paceBetweenQuestions();
           } else if (f.required && !unanswerableReason) {
-            unanswerableReason = 'لم يتطابق خيار السؤال: ' + f.label.slice(0, 70);
+            unanswerableReason = 'لم يتطابق خيار السؤال: ' + f.label.slice(0, 80);
+            failedQuestionLabel = f.label.slice(0, 100);
           }
         } else if (ariaRadios.length > 0) {
           var chosenAria = null;
@@ -1534,11 +1718,14 @@ const SHARED_FORM_DOM_HELPERS = `
             await humanTap(chosenAria);
             el.dataset.saiFilled = '1';
             filledCount += 1;
+            await paceBetweenQuestions();
           } else if (f.required && !unanswerableReason) {
-            unanswerableReason = 'لم يتطابق خيار السؤال: ' + f.label.slice(0, 70);
+            unanswerableReason = 'لم يتطابق خيار السؤال: ' + f.label.slice(0, 80);
+            failedQuestionLabel = f.label.slice(0, 100);
           }
         } else if (f.required && !unanswerableReason) {
-          unanswerableReason = 'لم يتطابق خيار السؤال: ' + f.label.slice(0, 70);
+          unanswerableReason = 'لم يتطابق خيار السؤال: ' + f.label.slice(0, 80);
+          failedQuestionLabel = f.label.slice(0, 100);
         }
         continue;
       }
@@ -1554,11 +1741,16 @@ const SHARED_FORM_DOM_HELPERS = `
           }
           el.dataset.saiFilled = '1';
           filledCount += 1;
+          await paceBetweenQuestions();
         }
       }
     }
 
-    return { filledCount: filledCount, unanswerableReason: unanswerableReason };
+    return {
+      filledCount: filledCount,
+      unanswerableReason: unanswerableReason,
+      failedQuestionLabel: failedQuestionLabel
+    };
   }
 `;
 
@@ -1788,7 +1980,11 @@ export function buildExtractJobsScript(
     }
 
     if (attempt === 4 || attempt === 9) {
-      try { window.scrollBy(0, 420); } catch (e) {}
+      try {
+        if (!document.querySelector('[role="dialog"], .jobs-easy-apply-modal')) {
+          window.scrollBy(0, 420);
+        }
+      } catch (e) {}
     }
     await sleep(650);
   }
@@ -1800,7 +1996,11 @@ export function buildExtractJobsScript(
     }
   }
 
-  try { window.scrollTo(0, 0); } catch (e) {}
+  try {
+    if (!document.querySelector('[role="dialog"], .jobs-easy-apply-modal')) {
+      window.scrollTo(0, 0);
+    }
+  } catch (e) {}
 
   post({ type: 'SCRIPT_DEBUG', step: 'extract.result', data: {
     url: location.pathname + location.search.slice(0, 120),
@@ -2085,7 +2285,21 @@ export function buildProcessCurrentJobScript(options: {
   function showTapPrompt(el, message) {
     try { clearTapPrompt(); } catch (e) {}
     if (el) {
-      try { el.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) {}
+      try {
+        var openMod = getOpenEasyApplyModal();
+        if (openMod) {
+          var sb = findScrollableModalContainer(el, openMod);
+          if (sb && sb.scrollHeight > sb.clientHeight + 4) {
+            var er = el.getBoundingClientRect();
+            var br = sb.getBoundingClientRect();
+            if (er.top < br.top + 20 || er.bottom > br.bottom - 20) {
+              sb.scrollTop = Math.max(0, Math.round(sb.scrollTop + (er.top - br.top) - br.height * 0.35));
+            }
+          }
+        } else {
+          el.scrollIntoView({ behavior: 'auto', block: 'center' });
+        }
+      } catch (e) {}
       el.setAttribute('data-sai-prev-outline', el.style.outline || '');
       el.setAttribute('data-sai-prev-shadow', el.style.boxShadow || '');
       el.setAttribute('data-sai-highlighted', '1');
@@ -2356,10 +2570,20 @@ export function buildProcessCurrentJobScript(options: {
         findActionElement(scope, easySubmitPattern, true) ||
         findActionElement(document, /submit application|submit for apply|submit registration|إرسال الطلب|ارسال الطلب|تقديم الطلب|تأكيد التسجيل|إتمام التقديم/i, true);
       if (btn) return btn;
-      // Scroll BOTH modal container and window to bottom in case Submit sits below the fold
-      try { if (scope && scope.scrollHeight > scope.clientHeight + 20) scope.scrollTop = scope.scrollHeight; } catch (e) {}
-      try { window.scrollTo(0, document.body.scrollHeight || 9999); } catch (e) {}
-      await sleep(350);
+      // Scroll ONLY the modal's internal scrollable container instantaneously (NEVER window.scrollTo when Easy Apply modal is open!)
+      var activeModal = getOpenEasyApplyModal();
+      if (activeModal) {
+        var modalScrollBox = findScrollableModalContainer(scope || activeModal, activeModal);
+        try {
+          if (modalScrollBox && modalScrollBox.scrollHeight > modalScrollBox.clientHeight + 10) {
+            modalScrollBox.scrollTop = modalScrollBox.scrollHeight;
+            await sleep(150);
+          }
+        } catch (e) {}
+      } else {
+        try { if (scope && scope.scrollHeight > scope.clientHeight + 20) scope.scrollTop = scope.scrollHeight; } catch (e) {}
+        await sleep(150);
+      }
       btn = findActionElement(scope, easySubmitPattern, false) ||
         findActionElement(scope, easySubmitPattern, true) ||
         findActionElement(document, /submit application|submit for apply|submit registration|إرسال الطلب|ارسال الطلب|تقديم الطلب|تأكيد التسجيل|إتمام التقديم/i, true);
@@ -2387,7 +2611,6 @@ export function buildProcessCurrentJobScript(options: {
       post({ type: 'SCRIPT_HEARTBEAT' });
       var stepSec = detectSecurityIssue();
       if (stepSec) {
-        await dismissModalSafely();
         post({ type: 'SECURITY_STOP', reason: stepSec });
         return;
       }
@@ -2406,11 +2629,24 @@ export function buildProcessCurrentJobScript(options: {
           return;
         }
         post({
-          type: 'JOB_FAILED',
-          reason: 'أُغلقت نافذة التقديم بشكل غير متوقع قبل الإرسال',
+          type: 'JOB_MANUAL_REQUIRED',
+          reason: 'اختفت نافذة التقديم قبل تأكيد الإرسال — راجع الصفحة يدوياً',
           resolvedJobId: resolvedJobId
         });
         return;
+      }
+
+      // Reset modal scroll to top on every new step + verify modal did not turn visually blank on WKWebView
+      if (step > 1) {
+        var stepModalCheck = await resetModalScrollAndCheckBlank(container);
+        if (stepModalCheck.blank) {
+          post({
+            type: 'JOB_MANUAL_REQUIRED',
+            reason: 'ظهرت شاشة بيضاء داخل نافذة التقديم السريع في الخطوة ' + step + ' — تم إيقاف الوكيل مؤقتاً بدون إغلاق أو تخطي',
+            resolvedJobId: resolvedJobId
+          });
+          return;
+        }
       }
 
       // 0. If an OTP / Verification Code box appeared, tap/focus it & wait for user's iOS keyboard AutoFill tap
@@ -2422,12 +2658,13 @@ export function buildProcessCurrentJobScript(options: {
       var unansweredFields = scanUnansweredFields(container, false);
       dbg('form.step', { step: step, fields: unansweredFields.map(function(f) { return f.kind + ':' + f.label.slice(0, 40); }) });
       var stepUnanswerable = null;
+      var stepFailedQuestion = null;
       if (unansweredFields.length > 0) {
         if (!AI_ENABLED) {
-          await dismissModalSafely();
           post({
             type: 'JOB_MANUAL_REQUIRED',
-            reason: 'تحتاج تدخل يدوي: ' + unansweredFields[0].label.slice(0, 70),
+            reason: 'تحتاج تدخل يدوي: ' + unansweredFields[0].label.slice(0, 80),
+            questionLabel: unansweredFields[0].label.slice(0, 100),
             resolvedJobId: resolvedJobId
           });
           return;
@@ -2448,13 +2685,20 @@ export function buildProcessCurrentJobScript(options: {
         var appliedRes = await applyAnswersToContainer(container, unansweredFields, agentResp.answers);
         aiAnswersUsedCount += appliedRes.filledCount;
         stepUnanswerable = appliedRes.unanswerableReason || null;
-        await humanPause(450, 800);
+        stepFailedQuestion = appliedRes.failedQuestionLabel || null;
+        if (agentResp.errorNote && !stepUnanswerable && scanUnansweredFields(container, false).length > 0) {
+          stepUnanswerable = agentResp.errorNote;
+        }
+        await humanPause(300, 500);
 
         // If some fields filled and an unanswerable remained, re-scan once to verify if anything genuinely required is still blank
         if (stepUnanswerable) {
           var stillEmpty = scanUnansweredFields(container, false);
           if (stillEmpty.length === 0) {
             stepUnanswerable = null;
+            stepFailedQuestion = null;
+          } else if (!stepFailedQuestion) {
+            stepFailedQuestion = stillEmpty[0].label.slice(0, 100);
           }
         }
       }
@@ -2479,6 +2723,7 @@ export function buildProcessCurrentJobScript(options: {
           post({
             type: 'JOB_MANUAL_REQUIRED',
             reason: 'تحتاج تدخل يدوي قبل الإرسال: ' + stepUnanswerable,
+            questionLabel: stepFailedQuestion || undefined,
             resolvedJobId: resolvedJobId
           });
           return;
@@ -2594,12 +2839,12 @@ export function buildProcessCurrentJobScript(options: {
         return;
       }
 
-      // If no Submit yet AND a genuinely required field on this intermediate step could not be answered, stop cleanly
+      // If no Submit yet AND a genuinely required field on this intermediate step could not be answered, PAUSE cleanly without closing/discarding the modal!
       if (stepUnanswerable && scanUnansweredFields(container, false).length > 0) {
-        await dismissModalSafely();
         post({
           type: 'JOB_MANUAL_REQUIRED',
           reason: 'تحتاج تدخل يدوي: ' + stepUnanswerable,
+          questionLabel: stepFailedQuestion || undefined,
           resolvedJobId: resolvedJobId
         });
         return;
@@ -2609,13 +2854,12 @@ export function buildProcessCurrentJobScript(options: {
       var nextBtn = findActionElement(container, easyNextPattern, false) ||
         findActionElement(container, easyNextPattern, true);
       if (!nextBtn) {
-        // Last chance: scroll bottom and re-check Submit before giving up
+        // Last chance: scroll bottom of modal container and re-check Submit before pausing
         var lateSubmit = await findEasySubmitButton(container);
         if (lateSubmit) continue;
-        await dismissModalSafely();
         post({
           type: 'JOB_MANUAL_REQUIRED',
-          reason: 'تحتاج تدخل يدوي: خطوة غير قياسية داخل نموذج التقديم',
+          reason: 'تحتاج تدخل يدوي: خطوة غير قياسية داخل نموذج التقديم (النموذج مفتوح أمامك)',
           resolvedJobId: resolvedJobId
         });
         return;
@@ -2688,10 +2932,11 @@ export function buildProcessCurrentJobScript(options: {
           var stillAlert = findVisibleValidationAlert(finalContainer);
           var afterFingerprint = normalize(finalContainer.innerText || '');
           if (stillAlert || afterFingerprint === beforeFingerprint) {
-            await dismissModalSafely();
+            // NEVER dismiss/discard the modal on validation block — keep it open for user or Retry!
             post({
               type: 'JOB_MANUAL_REQUIRED',
-              reason: 'تحتاج تدخل يدوي: ' + (stillAlert || 'توقف النموذج عند سؤال يتطلب إجابتك'),
+              reason: 'تحتاج تدخل يدوي: ' + (stillAlert || 'توقف النموذج عند سؤال لم يقبل الإجابة'),
+              questionLabel: stillAlert || undefined,
               resolvedJobId: resolvedJobId
             });
             return;
@@ -2700,19 +2945,19 @@ export function buildProcessCurrentJobScript(options: {
       }
     }
 
-    await dismissModalSafely();
+    // Never close/discard the filled modal if max steps reached
     post({
       type: 'JOB_MANUAL_REQUIRED',
-      reason: 'تحتاج تدخل يدوي: النموذج أطول من الخطوات القياسية',
+      reason: 'تحتاج تدخل يدوي: النموذج أطول من الخطوات القياسية (مفتوح لإكماله)',
       resolvedJobId: resolvedJobId
     });
   } catch (err) {
     if (err && err.message === 'SAI_ABORTED') return;
     dbg('process.error', { message: String((err && err.message) || err), stack: String((err && err.stack) || '').slice(0, 300) });
-    try { await dismissModalSafely(); } catch (e) {}
     post({
-      type: 'JOB_FAILED',
-      reason: 'تعذر معالجة النموذج: ' + (err && err.message ? err.message : 'خطأ غير متوقع')
+      type: 'JOB_MANUAL_REQUIRED',
+      reason: 'توقف مؤقت بسبب خطأ داخل النموذج: ' + (err && err.message ? err.message : 'خطأ غير متوقع'),
+      resolvedJobId: resolvedJobId
     });
   } finally {
     try { clearTapPrompt(); } catch (e) {}
@@ -3072,7 +3317,10 @@ export function buildAutoFillExternalCareerScript(options: {
         var appliedRes = await applyAnswersToContainer(container, fields, agentResp.answers);
         totalFilled += appliedRes.filledCount;
         lastUnanswerable = appliedRes.unanswerableReason || null;
-        await humanPause(450, 850);
+        if (agentResp.errorNote && !lastUnanswerable && scanUnansweredFields(container, false).length > 0) {
+          lastUnanswerable = agentResp.errorNote;
+        }
+        await humanPause(350, 600);
       }
 
       var needsResumeFile = hasRequiredEmptyFileUpload(container);
@@ -3084,9 +3332,20 @@ export function buildAutoFillExternalCareerScript(options: {
           findExtButton(document, extSubmitLooseRe, true, allowRegSubmit) ||
           findExtButton(document, extSubmitExactRe, true, allowRegSubmit);
         if (b) return b;
-        try { if (scope && scope.scrollHeight > scope.clientHeight + 20) scope.scrollTop = scope.scrollHeight; } catch (e) {}
-        try { window.scrollTo(0, document.body.scrollHeight || 9999); } catch (e) {}
-        await sleep(350);
+        var extModal = getOpenEasyApplyModal();
+        if (extModal) {
+          var extScrollBox = findScrollableModalContainer(scope || extModal, extModal);
+          try {
+            if (extScrollBox && extScrollBox.scrollHeight > extScrollBox.clientHeight + 10) {
+              extScrollBox.scrollTop = extScrollBox.scrollHeight;
+              await sleep(150);
+            }
+          } catch (e) {}
+        } else {
+          try { if (scope && scope.scrollHeight > scope.clientHeight + 20) scope.scrollTop = scope.scrollHeight; } catch (e) {}
+          try { window.scrollTo(0, document.body.scrollHeight || 9999); } catch (e) {}
+          await sleep(180);
+        }
         b = findExtButton(scope, extSubmitExactRe, true, allowRegSubmit) ||
           findExtButton(scope, extSubmitLooseRe, true, allowRegSubmit) ||
           findExtButton(document, extSubmitLooseRe, true, allowRegSubmit) ||
@@ -3147,6 +3406,7 @@ export function buildAutoFillExternalCareerScript(options: {
           post({
             type: 'JOB_MANUAL_REQUIRED',
             reason: 'تقديم خارجي يحتاج مراجعتك: ' + lastUnanswerable,
+            questionLabel: remainingRequired[0].label.slice(0, 100),
             externalUrl: location.href,
             resolvedJobId: RESOLVED_JOB_ID
           });
@@ -3163,8 +3423,9 @@ export function buildAutoFillExternalCareerScript(options: {
           await humanPause(550, 950);
           await humanTap(liveSubmit);
 
-          for (var cw = 0; cw < 16; cw++) {
+          for (var cw = 0; cw < 28; cw++) {
             await sleep(550);
+            if (cw % 5 === 0) post({ type: 'SCRIPT_HEARTBEAT' });
             if (detectCaptcha()) {
               window.ReactNativeWebView.postMessage(JSON.stringify({
                 type: 'CAPTCHA_DETECTED',
@@ -3321,6 +3582,36 @@ export function buildPageProbeScript(token: string, expect: string): string {
     stale: stale,
     ready: document.readyState !== 'loading' && hasContent && (!expect || href.indexOf(expect) !== -1),
     size: ((document.body && document.body.innerText) || '').length
+  }));
+})();
+true;`;
+}
+
+/**
+ * Lightweight live check used by RunContext's watchdog so a global timeout NEVER aborts,
+ * reloads, or skips while an Easy Apply modal or external company career form is open.
+ */
+export function buildActiveFormProbeScript(token: string): string {
+  return `(function() {
+  var href = String(location.href || '');
+  var host = String(location.hostname || '').toLowerCase();
+  var isLinkedIn = /(^|\\.)linkedin\\.com$/i.test(host);
+  var modal = document.querySelector('.jobs-easy-apply-modal, [role="dialog"], dialog[open], [aria-modal="true"]');
+  var hasOpenModal = false;
+  if (modal) {
+    try {
+      var r = modal.getBoundingClientRect();
+      hasOpenModal = r.width > 40 && r.height > 40;
+    } catch (e) {}
+  }
+  var hasFormInputs = document.querySelectorAll('form, input:not([type="hidden"]), textarea, select, [role="combobox"], [role="radio"]').length > 0;
+  window.ReactNativeWebView && window.ReactNativeWebView.postMessage(JSON.stringify({
+    type: 'ACTIVE_FORM_PROBE',
+    token: ${JSON.stringify(token)},
+    hasOpenModal: hasOpenModal,
+    isExternalSite: !isLinkedIn && /^https?:\\/\\//i.test(href),
+    hasActiveForm: hasOpenModal || (!isLinkedIn && hasFormInputs),
+    href: href
   }));
 })();
 true;`;

@@ -33,6 +33,7 @@ export default function HistoryScreen() {
   const isRunning =
     phase === 'searching' ||
     phase === 'processing' ||
+    phase === 'paused_manual' ||
     phase === 'waiting_delay';
 
   const filtered = useMemo(() => {

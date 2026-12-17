@@ -10,6 +10,7 @@ import {
   resolveOfflineCvFallback,
 } from '@/lib/formAgentClient';
 import {
+  buildActiveFormProbeScript,
   buildAutoFillExternalCareerScript,
   buildClickCardIndexScript,
   buildConfirmSubmittedScript,
@@ -869,5 +870,52 @@ describe('captcha detection, human-like tap, and field scanning', () => {
         'Tamara'
       )
     ).toBeNull();
+  });
+
+  it('prevents WKWebView blank modal (zero smooth scroll, safe modal container scroll, blank check, question pacing) and never dismisses modal before Submit confirmation', () => {
+    const processJs = buildProcessCurrentJobScript({
+      runId: 'run_wkwebview_fix',
+      dryRun: false,
+      aiFormAgentEnabled: true,
+      includeExternalJobs: true,
+      excludedKeywords: [],
+    });
+    const extJs = buildAutoFillExternalCareerScript({
+      runId: 'ext_wkwebview_fix',
+      dryRun: false,
+      aiFormAgentEnabled: true,
+      knownTitle: 'HR Specialist',
+      knownCompany: 'Tamara',
+    });
+    const fillJs = buildFillCurrentPageFormScript();
+    const probeJs = buildActiveFormProbeScript('probe_1');
+
+    expect(() => new Function(processJs)).not.toThrow();
+    expect(() => new Function(extJs)).not.toThrow();
+    expect(() => new Function(fillJs)).not.toThrow();
+    expect(() => new Function(probeJs)).not.toThrow();
+
+    // Zero behavior: 'smooth' anywhere in generated scripts
+    expect(processJs).not.toMatch(/behavior\s*:\s*['"]smooth['"]/);
+    expect(extJs).not.toMatch(/behavior\s*:\s*['"]smooth['"]/);
+    expect(fillJs).not.toMatch(/behavior\s*:\s*['"]smooth['"]/);
+
+    // Safe modal scrolling, blank modal repaint check, and 250-400ms pacing between questions
+    expect(processJs).toContain('function getOpenEasyApplyModal()');
+    expect(processJs).toContain('function findScrollableModalContainer');
+    expect(processJs).toContain('async function scrollInsideModalSafely');
+    expect(processJs).toContain('async function resetModalScrollAndCheckBlank');
+    expect(processJs).toContain('async function paceBetweenQuestions');
+    expect(processJs).toContain('confirmWait < 30');
+    expect(processJs).toContain('await sleep(400)');
+
+    // Active form watchdog probe script
+    expect(probeJs).toContain("type: 'ACTIVE_FORM_PROBE'");
+    expect(probeJs).toContain('hasEasyModal');
+    expect(probeJs).toContain('hasExternalForm');
+
+    // dismissModalSafely() must ONLY be invoked in DRY_RUN and post-confirmed Submit (2 call sites + 1 definition = 3 occurrences)
+    const dismissMatches = processJs.match(/dismissModalSafely\(/g) || [];
+    expect(dismissMatches.length).toBe(3);
   });
 });

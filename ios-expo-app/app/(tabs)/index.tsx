@@ -20,6 +20,9 @@ export default function HomeScreen() {
     countdownSeconds,
     pausedForCaptcha,
     resumeAfterCaptcha,
+    pausedJob,
+    retryPausedJob,
+    skipPausedJob,
     startBatch,
     stopBatch,
   } = useRunContext();
@@ -27,6 +30,7 @@ export default function HomeScreen() {
   const isRunning =
     phase === 'searching' ||
     phase === 'processing' ||
+    phase === 'paused_manual' ||
     phase === 'waiting_delay';
 
   const isAuthenticated = sessionState === 'authenticated';
@@ -65,7 +69,7 @@ export default function HomeScreen() {
         <Text style={styles.modeBody}>
           {settings.dryRunMode
             ? 'يمر التطبيق على الوظائف ويفحص النماذج دون ضغط إرسال. يمكنك تغييره من تبويب الإعدادات متى ما أردت.'
-            : 'يقدم تلقائياً بسيرتك المحفوظة في لنكد إن مع فاصل عشوائي 45 إلى 120 ثانية وتخطي الأسئلة الإضافية.'}
+            : 'يقدم تلقائياً بسيرتك المحفوظة في لنكد إن مع فاصل عشوائي 45 إلى 120 ثانية ويتوقف مؤقتاً دون فقدان النموذج عند الحاجة لتدخل يدوي.'}
         </Text>
       </View>
 
@@ -78,6 +82,39 @@ export default function HomeScreen() {
           <Pressable onPress={resumeAfterCaptcha} style={styles.resumeButton}>
             <Text style={styles.resumeButtonText}>متابعة الدفعة</Text>
           </Pressable>
+        </View>
+      )}
+
+      {pausedJob && !pausedForCaptcha && (
+        <View style={styles.captchaBanner}>
+          <Text style={styles.captchaTitle}>
+            ⏸️ توقف مؤقت — {pausedJob.title}
+          </Text>
+          <Text style={styles.captchaBody}>
+            {pausedJob.errorCode ? `[${pausedJob.errorCode}] ` : ''}
+            {pausedJob.reason}
+            {pausedJob.questionLabel ? `\nالسؤال: ${pausedJob.questionLabel}` : ''}
+          </Text>
+          <View style={{ flexDirection: 'row', gap: 8 }}>
+            <Pressable
+              onPress={() => {
+                router.push('/(tabs)/linkedin');
+                retryPausedJob();
+              }}
+              style={[styles.resumeButton, { flex: 1 }]}
+            >
+              <Text style={styles.resumeButtonText}>إعادة المحاولة</Text>
+            </Pressable>
+            <Pressable
+              onPress={skipPausedJob}
+              style={[
+                styles.resumeButton,
+                { flex: 1, backgroundColor: '#b45309' },
+              ]}
+            >
+              <Text style={styles.resumeButtonText}>تخطي الوظيفة</Text>
+            </Pressable>
+          </View>
         </View>
       )}
 
