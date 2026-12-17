@@ -313,10 +313,14 @@ const SHARED_FORM_DOM_HELPERS = `
   }
 
   /**
-   * Realistic single-finger iOS Safari tap:
-   * 1) Scrolls element into center of viewport and uses native iOS TouchSynth (isTrusted=true UITouch).
-   * 2) Falls back to full Hover -> Focus -> TouchEvents -> PointerEvents -> MouseEvents -> Click cascade
-   *    if native TouchSynth is unavailable or element is offscreen.
+   * Click-verified single-finger iOS Safari tap:
+   * 1) Scrolls element into center of viewport.
+   * 2) Tries native iOS TouchSynth (isTrusted=true UITouch) while listening for an actual DOM 'click'
+   *    on the target element. If TouchSynth lands inside WKWebView with a coordinate offset (e.g. +13pt),
+   *    automatically calibrates the offset and retries once natively to hit dead center.
+   * 3) GUARANTEED FALLBACK: If native TouchSynth did not actually deliver a 'click' to the target
+   *    (e.g. WebKit dropped click or coordinate mismatch), immediately executes the proven full
+   *    Hover -> Focus -> TouchEvents -> PointerEvents -> MouseEvents -> el.click() cascade.
    */
   async function humanTap(el) {
     if (!el) return false;
@@ -335,22 +339,101 @@ const SHARED_FORM_DOM_HELPERS = `
 
     rect = el.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) return false;
-    var jitterX = (Math.random() - 0.5) * Math.min(rect.width * 0.28, 16);
-    var jitterY = (Math.random() - 0.5) * Math.min(rect.height * 0.28, 10);
+    var jitterX = (Math.random() - 0.5) * Math.min(rect.width * 0.24, 12);
+    var jitterY = (Math.random() - 0.5) * Math.min(rect.height * 0.24, 8);
     var cx = Math.max(rect.left + 4, Math.min(rect.right - 4, rect.left + rect.width / 2 + jitterX));
     var cy = Math.max(rect.top + 4, Math.min(rect.bottom - 4, rect.top + rect.height / 2 + jitterY));
 
     var vw = window.innerWidth || 430;
     var vh = window.innerHeight || 932;
+
     if (cx >= 4 && cy >= 4 && cx <= vw - 4 && cy <= vh - 4) {
-      var nativeOk = await requestNativeTap(cx, cy);
-      if (nativeOk) {
-        dbg('tap.native', { x: Math.round(cx), y: Math.round(cy) });
+      var clickTarget = (el.closest && el.closest('button, a, [role="button"], label')) || el;
+      var offset = window.__SAI_TAP_OFFSET__ || { dx: 0, dy: 0 };
+
+      async function tryNativeTapOnce(reqX, reqY) {
+        var targetClicked = false;
+        var winPoint = null;
+
+        function onTargetClick() {
+          targetClicked = true;
+        }
+        function onWinEvent(ev) {
+          if (ev && ev.isTrusted) {
+            if (typeof ev.clientX === 'number' && typeof ev.clientY === 'number' && (ev.clientX > 0 || ev.clientY > 0)) {
+              winPoint = { x: ev.clientX, y: ev.clientY };
+            }
+            if (ev.type === 'click' && ev.target && (ev.target === clickTarget || ev.target === el || (clickTarget.contains && clickTarget.contains(ev.target)))) {
+              targetClicked = true;
+            }
+          }
+        }
+
+        try { clickTarget.addEventListener('click', onTargetClick, true); } catch (e) {}
+        try { window.addEventListener('pointerdown', onWinEvent, true); } catch (e) {}
+        try { window.addEventListener('click', onWinEvent, true); } catch (e) {}
+
+        var nativeOk = false;
+        try {
+          nativeOk = await requestNativeTap(reqX, reqY);
+          // Give WebKit up to 240ms after touchUp to synthesize and deliver DOM click
+          if (nativeOk && !targetClicked) {
+            for (var w = 0; w < 8; w++) {
+              await sleep(30);
+              if (targetClicked || !document.contains(el)) {
+                targetClicked = true;
+                break;
+              }
+            }
+          }
+        } finally {
+          try { clickTarget.removeEventListener('click', onTargetClick, true); } catch (e) {}
+          try { window.removeEventListener('pointerdown', onWinEvent, true); } catch (e) {}
+          try { window.removeEventListener('click', onWinEvent, true); } catch (e) {}
+        }
+
+        return { nativeOk: nativeOk, targetClicked: targetClicked, winPoint: winPoint };
+      }
+
+      var reqX1 = cx - offset.dx;
+      var reqY1 = cy - offset.dy;
+      var attempt1 = await tryNativeTapOnce(reqX1, reqY1);
+
+      if (attempt1.winPoint) {
+        var errX1 = attempt1.winPoint.x - reqX1;
+        var errY1 = attempt1.winPoint.y - reqY1;
+        if (Math.abs(errX1) <= 80 && Math.abs(errY1) <= 160) {
+          window.__SAI_TAP_OFFSET__ = { dx: errX1, dy: errY1 };
+          offset = window.__SAI_TAP_OFFSET__;
+        }
+      }
+
+      if (attempt1.targetClicked) {
+        dbg('tap.native_hit', { x: Math.round(cx), y: Math.round(cy), dx: Math.round(offset.dx), dy: Math.round(offset.dy) });
         return true;
       }
+
+      // If first native tap landed inside WKWebView with a measurable offset, calibrate and retry ONCE natively
+      if (attempt1.nativeOk && attempt1.winPoint && (Math.abs(offset.dx) > 2 || Math.abs(offset.dy) > 2)) {
+        var reqX2 = cx - offset.dx;
+        var reqY2 = cy - offset.dy;
+        if (reqX2 >= 4 && reqY2 >= 4 && reqX2 <= vw - 4 && reqY2 <= vh - 4) {
+          var attempt2 = await tryNativeTapOnce(reqX2, reqY2);
+          if (attempt2.targetClicked) {
+            dbg('tap.native_calibrated_hit', { x: Math.round(cx), y: Math.round(cy), dx: Math.round(offset.dx), dy: Math.round(offset.dy) });
+            return true;
+          }
+        }
+      }
+
+      dbg('tap.fallback_js', {
+        nativeOk: attempt1.nativeOk,
+        winPoint: attempt1.winPoint ? (Math.round(attempt1.winPoint.x) + ',' + Math.round(attempt1.winPoint.y)) : 'none',
+        target: Math.round(cx) + ',' + Math.round(cy)
+      });
     }
 
-    // Fallback JS event cascade when native TouchSynth is unavailable
+    // Guaranteed JS event cascade fallback whenever native TouchSynth did not hit target
     // 1. Hover
     try { el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, cancelable: true, clientX: cx, clientY: cy })); } catch (e) {}
     try { el.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, cancelable: true, clientX: cx - 8, clientY: cy - 8 })); } catch (e) {}
@@ -1356,25 +1439,32 @@ export function buildProcessCurrentJobScript(options: {
   }
 
   function findExternalApply() {
-    var extLinks = deepAll('a[href*="offsite" i], a[href*="externalApply" i], a[href*="openOffsiteApply" i], a[href*="/redir/redirect" i]').filter(function(a) {
+    var easyRe = /easy apply|التقدم السهل|التقديم السهل|تقدم سهل|تقديم سهل/i;
+    var extLinks = deepAll('a[href*="offsite" i], a[href*="externalApply" i], a[href*="openOffsiteApply" i]').filter(function(a) {
       if (!isVisible(a)) return false;
       if (a.closest('[componentkey^="job-card-component-ref-"], [data-job-id], [data-occludable-job-id], nav, footer')) return false;
       var txt = cleanLabel((a.getAttribute('aria-label') || '') + ' ' + (a.innerText || a.textContent || ''));
-      if (/apply|تقدم|التقدم|التقديم|موقع الشركة|company/i.test(txt) || /offsite|externalApply|openOffsiteApply/i.test(a.href || '')) {
-        return true;
-      }
-      return false;
+      return !easyRe.test(txt);
     });
     if (extLinks.length) return extLinks[0];
-    return findActionElement(
-      document,
-      /^(apply|apply now|تقدم|تقدم الآن|التقدم|التقديم|التقدم الآن|التقديم الآن)$/i,
-      true
-    ) || findActionElement(
-      document,
-      /apply on company|apply externally|external apply|التقدم على موقع|تقدم عبر موقع|التقديم على موقع/i,
-      true
-    );
+
+    var candidates = deepAll('button, a, [role="button"]', document);
+    for (var i = 0; i < candidates.length; i++) {
+      var el = candidates[i];
+      if (!isVisible(el) || el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+      if (el.closest('[componentkey^="job-card-component-ref-"], [data-job-id], [data-occludable-job-id], nav, footer, [role="tablist"], [role="menubar"]')) continue;
+      if (isFilterChip(el)) continue;
+      var label = cleanLabel(el.getAttribute('aria-label') || '').replace(/[\\u2190-\\u21FF\\u2B00-\\u2BFF↗↘→←]/g, '').trim();
+      var text = cleanLabel(el.innerText || el.textContent || '').replace(/[\\u2190-\\u21FF\\u2B00-\\u2BFF↗↘→←]/g, '').trim();
+      if (easyRe.test(label) || easyRe.test(text)) continue;
+      if (text.length <= 45 && /^(apply|apply now|apply externally|تقدم|تقدم الآن|التقدم|التقديم|التقدم الآن|التقديم الآن)$/i.test(text)) {
+        return el;
+      }
+      if (label.length <= 140 && (/apply on company|apply externally|external apply|التقدم على موقع|تقدم عبر موقع|التقديم على موقع|التقدم لوظيفة|التقدم للوظيفة/i.test(label))) {
+        return el;
+      }
+    }
+    return null;
   }
 
   async function dismissModalSafely() {

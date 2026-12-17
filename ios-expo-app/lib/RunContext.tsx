@@ -213,7 +213,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
     const extClick = externalApplyClickedRef.current;
     if (
       extClick &&
-      /^https:\/\//i.test(url) &&
+      /^https?:\/\//i.test(url) &&
       !isTrustedLinkedInUrl(url) &&
       pendingMsgResolverRef.current
     ) {
@@ -459,7 +459,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
             const extInfo = externalApplyClickedRef.current;
             const currentUrl = lastLoadedUrlRef.current;
             const targetUrl =
-              currentUrl && /^https:\/\//i.test(currentUrl) && !isTrustedLinkedInUrl(currentUrl)
+              currentUrl && /^https?:\/\//i.test(currentUrl) && !isTrustedLinkedInUrl(currentUrl)
                 ? currentUrl
                 : extInfo.url;
             finish({
@@ -600,13 +600,28 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         const currentUrl = lastLoadedUrlRef.current;
         const alreadyOnExternal =
           Boolean(currentUrl) &&
-          /^https:\/\//i.test(currentUrl) &&
+          /^https?:\/\//i.test(currentUrl) &&
           !isTrustedLinkedInUrl(currentUrl);
 
         let navUrl = '';
-        if (!alreadyOnExternal && outcome.externalUrl && /^https:\/\//i.test(outcome.externalUrl)) {
+        if (!alreadyOnExternal && outcome.externalUrl && /^https?:\/\//i.test(outcome.externalUrl)) {
           setStatusMessage('جاري فتح موقع التقديم الخارجي للشركة...');
           navUrl = await waitForNavigation(outcome.externalUrl, '', 25000);
+        } else if (!alreadyOnExternal) {
+          // Button-driven JS redirect may take a few seconds to finish hopping off LinkedIn
+          setStatusMessage('جاري انتظار التحويل إلى موقع التقديم الخارجي...');
+          for (let waitIdx = 0; waitIdx < 16; waitIdx++) {
+            if (abortFlagRef.current) break;
+            await new Promise((r) => setTimeout(r, 500));
+            const cur = lastLoadedUrlRef.current;
+            if (cur && /^https?:\/\//i.test(cur) && !isTrustedLinkedInUrl(cur)) {
+              navUrl = cur;
+              break;
+            }
+          }
+          if (navUrl) {
+            await new Promise((r) => setTimeout(r, 1500));
+          }
         } else {
           setStatusMessage('جاري انتظار تحميل نموذج التقديم على موقع الشركة...');
           await new Promise((r) => setTimeout(r, 1800));

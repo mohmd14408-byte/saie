@@ -580,6 +580,9 @@ describe('captcha detection, human-like tap, and field scanning', () => {
     expect(js).toContain('function requestNativeTap');
     expect(js).toContain("type: 'NATIVE_TAP_REQUEST'");
     expect(js).toContain('__SAI_RESOLVE_NATIVE_TAP__');
+    expect(js).toContain('tryNativeTapOnce');
+    expect(js).toContain('__SAI_TAP_OFFSET__');
+    expect(js).toContain('tap.fallback_js');
     expect(js).toContain('var ALLOW_EXTERNAL = true');
     expect(js).toContain('function findExternalApply()');
     expect(js).toContain('autoExternal: true');

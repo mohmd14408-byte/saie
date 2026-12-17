@@ -337,7 +337,7 @@ export default function LinkedInScreen() {
           onNavigationStateChange={handleNavigationChange}
           onOpenWindow={(syntheticEvent) => {
             const targetUrl = syntheticEvent.nativeEvent?.targetUrl;
-            if (targetUrl && /^https:\/\//i.test(targetUrl)) {
+            if (targetUrl && /^https?:\/\//i.test(targetUrl)) {
               if (!isRunning || settings.includeExternalJobs || isTrustedLinkedInUrl(targetUrl)) {
                 debugLog('webview.openWindow', targetUrl.slice(0, 160));
                 webViewRef.current?.injectJavaScript(
@@ -366,13 +366,13 @@ export default function LinkedInScreen() {
             if (!request.isTopFrame) return true;
             if (isRunning) {
               if (isTrustedLinkedInUrl(request.url)) return true;
-              if (settings.includeExternalJobs && /^https:\/\//i.test(request.url)) {
+              if (settings.includeExternalJobs && /^https?:\/\//i.test(request.url)) {
                 return true;
               }
               return false;
             }
             // Outside automated batch, allow HTTPS external career forms so 1-tap AI Form Fill works there too
-            return /^https:\/\//i.test(request.url);
+            return /^https?:\/\//i.test(request.url);
           }}
           renderLoading={() => (
             <View style={styles.loaderOverlay}>
