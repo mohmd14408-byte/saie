@@ -648,4 +648,112 @@ describe('captcha detection, human-like tap, and field scanning', () => {
     expect(fit?.value).toContain('Majmaah University');
     expect(fit?.value).toContain('CIPD Level 3');
   });
+
+  it('recognizes Quick Apply (التقديم السريع), standalone Yes/No radios, toggle pairs, and OTP AutoFill wait in injected scripts', () => {
+    const extractJs = buildExtractJobsScript('الرياض', true);
+    const processJs = buildProcessCurrentJobScript({
+      runId: 'run_quick_otp',
+      dryRun: false,
+      aiFormAgentEnabled: true,
+      includeExternalJobs: true,
+      excludedKeywords: [],
+    });
+    const extJs = buildAutoFillExternalCareerScript({
+      runId: 'ext_quick_otp',
+      dryRun: false,
+      aiFormAgentEnabled: true,
+      knownTitle: 'HR Specialist',
+      knownCompany: 'Tamara',
+    });
+
+    expect(() => new Function(extractJs)).not.toThrow();
+    expect(() => new Function(processJs)).not.toThrow();
+    expect(() => new Function(extJs)).not.toThrow();
+
+    expect(extractJs).toContain('التقديم السريع');
+    expect(processJs).toContain('التقديم السريع');
+    expect(processJs).toContain('data-sai-radio-group');
+    expect(processJs).toContain('data-sai-toggle-group');
+    expect(processJs).toContain('function waitForOtpEntry');
+    expect(processJs).toContain('one-time-code');
+    expect(processJs).toContain("type: 'OTP_REQUIRED'");
+    expect(processJs).toContain("type: 'OTP_FILLED'");
+    expect(extJs).toContain('waitForOtpEntry');
+  });
+
+  it('answers CV-grounded education, employer, and Yes/No screening questions truthfully even when not in Settings', () => {
+    expect(
+      resolveKnownProfileField(
+        { id: 'u1', kind: 'text', label: 'University / School', required: true },
+        DEFAULT_SETTINGS
+      )
+    ).toEqual({ id: 'u1', canAnswer: true, value: 'Majmaah University' });
+
+    expect(
+      resolveKnownProfileField(
+        { id: 'm1', kind: 'text', label: 'Field of study / Major', required: true },
+        DEFAULT_SETTINGS
+      )
+    ).toEqual({ id: 'm1', canAnswer: true, value: 'Human Resources' });
+
+    expect(
+      resolveKnownProfileField(
+        { id: 'g1', kind: 'number', label: 'Graduation Year', required: true },
+        DEFAULT_SETTINGS
+      )
+    ).toEqual({ id: 'g1', canAnswer: true, value: '2023' });
+
+    expect(
+      resolveKnownProfileField(
+        {
+          id: 'yn1',
+          kind: 'radio',
+          label: 'Do you have experience in HR operations and recruitment?',
+          required: true,
+          options: ['Yes', 'No'],
+        },
+        DEFAULT_SETTINGS
+      )
+    ).toEqual({ id: 'yn1', canAnswer: true, value: 'Yes' });
+
+    expect(
+      resolveKnownProfileField(
+        {
+          id: 'yn2',
+          kind: 'radio',
+          label: 'Have you previously worked for this company?',
+          required: true,
+          options: ['Yes', 'No'],
+        },
+        DEFAULT_SETTINGS
+      )
+    ).toEqual({ id: 'yn2', canAnswer: true, value: 'No' });
+
+    expect(
+      resolveKnownProfileField(
+        {
+          id: 'yn3',
+          kind: 'radio',
+          label: 'هل أنت مقيم في الرياض حالياً؟',
+          required: true,
+          options: ['نعم', 'لا'],
+        },
+        DEFAULT_SETTINGS
+      )
+    ).toEqual({ id: 'yn3', canAnswer: true, value: 'نعم' });
+
+    expect(
+      resolveOfflineCvFallback(
+        {
+          id: 'yn4',
+          kind: 'radio',
+          label: 'Do you hold a Master degree or 5+ years of SAP experience?',
+          required: true,
+          options: ['Yes', 'No'],
+        },
+        'HR Specialist',
+        'Company'
+      )
+    ).toEqual({ id: 'yn4', canAnswer: true, value: 'No' });
+  });
 });

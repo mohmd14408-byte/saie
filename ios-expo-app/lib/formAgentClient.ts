@@ -17,6 +17,8 @@ export interface FormQuestionField {
   label: string;
   required: boolean;
   options?: string[];
+  sectionHeading?: string;
+  errorText?: string;
 }
 
 export interface FormQuestionAnswer {
@@ -445,33 +447,151 @@ export function resolveKnownProfileField(
     }
   }
 
-  // Relocation / Onsite / Commuting
-  if (/relocate|commute|onsite|on-site|حضوري|الانتقال|الدوام من مقر/.test(lbl)) {
+  // Relocation / Onsite / Commuting / Riyadh / Saudi Arabia location Yes/No
+  if (/relocate|commute|onsite|on-site|hybrid|حضوري|الانتقال|الدوام من مقر|العمل في الرياض|مقيم في الرياض|residing in|currently.*(?:riyadh|saudi|ksa)|based in.*(?:riyadh|saudi|ksa)/i.test(lbl)) {
     if (field.kind === 'select' || field.kind === 'radio') {
-      const target = settings.willingToRelocate ? [/^yes|نعم/i] : [/^no\b|^لا(\s|$|،)/i];
+      const isRiyadhOrKsa = /riyadh|saudi|ksa|الرياض|السعودية/i.test(lbl);
+      const target = (isRiyadhOrKsa || settings.willingToRelocate || /commute|onsite|on-site|hybrid|حضوري/i.test(lbl))
+        ? [/^yes\b|^نعم(\s|$|،)/i]
+        : [/^no\b|^لا(\s|$|،)/i];
       const matched = pickMatchingOption(opts, target);
       if (matched) return { id: field.id, canAnswer: true, value: matched };
     }
   }
 
-  // English / Arabic proficiency
+  // English / Arabic proficiency (supports BOTH level selects AND Yes/No radios!)
   if (/english|الإنجليزية|الانجليزية/.test(lbl) && (field.kind === 'select' || field.kind === 'radio')) {
     const matched = pickMatchingOption(opts, [
-      /professional|conversational|fluent|good|جيد|متقدم|ممتاز/i,
+      /professional|conversational|fluent|very good|good|جيد|متقدم|ممتاز/i,
+      /^yes\b|^نعم(\s|$|،)/i,
     ]);
     if (matched) return { id: field.id, canAnswer: true, value: matched };
   }
   if (/arabic|العربية/.test(lbl) && (field.kind === 'select' || field.kind === 'radio')) {
     const matched = pickMatchingOption(opts, [
       /native|bilingual|fluent|اللغة الأم|بطلاقة|ممتاز/i,
+      /^yes\b|^نعم(\s|$|،)/i,
     ]);
     if (matched) return { id: field.id, canAnswer: true, value: matched };
+  }
+
+  // Education details grounded directly in FIXED_CV_SUMMARY (even when not in Settings!)
+  if (
+    /university|college|school|alma mater|institution|الجامعة|اسم الجامعة|المؤسسة التعليمية/.test(
+      lbl
+    ) &&
+    (field.kind === 'text' || field.kind === 'combobox' || field.kind === 'select')
+  ) {
+    if (field.kind === 'select') {
+      const matched = pickMatchingOption(opts, [/majmaah|المجمعة/i]);
+      if (matched) return { id: field.id, canAnswer: true, value: matched };
+    } else {
+      return {
+        id: field.id,
+        canAnswer: true,
+        value: isArabicLabel ? 'جامعة المجمعة' : 'Majmaah University',
+      };
+    }
+  }
+
+  if (
+    /\bmajor\b|field of study|discipline|specialization|التخصص|مجال الدراسة/.test(lbl) &&
+    (field.kind === 'text' || field.kind === 'combobox' || field.kind === 'select')
+  ) {
+    if (field.kind === 'select') {
+      const matched = pickMatchingOption(opts, [/human resources|\bhr\b|business|الموارد البشرية|إدارة الأعمال/i]);
+      if (matched) return { id: field.id, canAnswer: true, value: matched };
+    } else {
+      return {
+        id: field.id,
+        canAnswer: true,
+        value: isArabicLabel ? 'الموارد البشرية' : 'Human Resources',
+      };
+    }
+  }
+
+  if (
+    /graduation year|year of graduation|سنة التخرج|عام التخرج/.test(lbl) &&
+    (field.kind === 'text' || field.kind === 'number' || field.kind === 'select')
+  ) {
+    if (field.kind === 'select') {
+      const matched = pickMatchingOption(opts, [/\b2023\b/]);
+      if (matched) return { id: field.id, canAnswer: true, value: matched };
+    } else {
+      return { id: field.id, canAnswer: true, value: '2023' };
+    }
+  }
+
+  // Recent Employer / Company from CV (when explicitly asked)
+  if (
+    /(?:current|last|most recent|previous)\s+(?:company|employer|organization)|الشركة الحالية|جهة العمل السابقة|آخر جهة عمل/.test(
+      lbl
+    ) &&
+    field.kind === 'text'
+  ) {
+    return {
+      id: field.id,
+      canAnswer: true,
+      value: isArabicLabel
+        ? 'جمعية البر الخيرية بالزلفي'
+        : 'Al-Birr Charity Association',
+    };
+  }
+
+  // Standard HR compliance / eligibility Yes/No radio or select questions
+  if (field.kind === 'radio' || field.kind === 'select') {
+    // 18+ / legal working age
+    if (/18 years|at least 18|legal age|عمرك.*18|أكبر من 18/.test(lbl)) {
+      const matched = pickMatchingOption(opts, [/^yes\b|^نعم(\s|$|،)/i]);
+      if (matched) return { id: field.id, canAnswer: true, value: matched };
+    }
+    // Previously employed / relatives at company / conflict of interest
+    if (
+      /previously worked|worked for .* before|former employee|relatives working|family member.*working|conflict of interest|سبق.*العمل|أقارب يعملون|تعارض مصالح/.test(
+        lbl
+      )
+    ) {
+      const matched = pickMatchingOption(opts, [/^no\b|^لا(\s|$|،)/i]);
+      if (matched) return { id: field.id, canAnswer: true, value: matched };
+    }
+    // Gender (Saudi application forms)
+    if (/\bgender\b|\bsex\b|الجنس/.test(lbl) && !/nationality|الجنسية/.test(lbl)) {
+      const matched = pickMatchingOption(opts, [/^male\b|^ذكر(\s|$)/i]);
+      if (matched) return { id: field.id, canAnswer: true, value: matched };
+    }
+    // Full-time / Immediate start Yes/No
+    if (
+      /full[- ]?time|available immediately|start immediately|الدوام الكامل|المباشرة الفورية/.test(
+        lbl
+      )
+    ) {
+      const matched = pickMatchingOption(opts, [/^yes\b|^نعم(\s|$|،)|full[- ]?time|دوام كامل/i]);
+      if (matched) return { id: field.id, canAnswer: true, value: matched };
+    }
+    // CV-verified core HR & Office skills (Yes/No ONLY — never guesses numeric years!)
+    const hasYesNoOptions =
+      opts.length > 0 &&
+      opts.some((o) => /^yes\b|^نعم(\s|$|،)/i.test(o.trim())) &&
+      opts.some((o) => /^no\b|^لا(\s|$|،)/i.test(o.trim()));
+    if (
+      hasYesNoOptions &&
+      !mentionsNonBachelorDegree &&
+      !/\b(?:sap|oracle|python|java|sql|workday admin|5\+|6\+|7\+|8\+|10\+|senior|director|managerial)\b/i.test(
+        lbl
+      ) &&
+      /(?:experience|proficient|familiar|knowledge|skilled|background|خبرة|إلمام|إجادة).*(?:human resources|\bhr\b|hr operations|recruitment|onboarding|talent acquisition|hris|excel|ms office|microsoft office|ms word|google workspace|administrative|records management|الموارد البشرية|التوظيف|تهيئة الموظفين|إكسل|اكسل|أوفيس|الشؤون الإدارية)/i.test(
+        lbl
+      )
+    ) {
+      const matched = pickMatchingOption(opts, [/^yes\b|^نعم(\s|$|،)/i]);
+      if (matched) return { id: field.id, canAnswer: true, value: matched };
+    }
   }
 
   // Consent / Privacy / Accuracy checkboxes
   if (
     field.kind === 'checkbox' &&
-    /agree|consent|privacy|terms|confirm|accurate|أوافق|الخصوصية|صحة البيانات/.test(lbl)
+    /agree|consent|privacy|terms|confirm|accurate|acknowledge|certify|أوافق|الخصوصية|صحة البيانات|أقر/.test(lbl)
   ) {
     return { id: field.id, canAnswer: true, value: 'true' };
   }
@@ -647,9 +767,26 @@ export function resolveOfflineCvFallback(
   jobTitle: string,
   company: string
 ): FormQuestionAnswer | null {
-  if (field.kind !== 'textarea' && field.kind !== 'text') return null;
   const lbl = field.label.toLowerCase();
   const isArabic = /[\u0600-\u06FF]/.test(field.label);
+  const opts = field.options ?? [];
+
+  // Truthful Yes/No offline fallback for clearly unsupported degrees/tools/seniority
+  if ((field.kind === 'radio' || field.kind === 'select') && opts.length > 0) {
+    const noOpt = pickMatchingOption(opts, [/^no\b|^لا(\s|$|،)/i]);
+    if (
+      noOpt &&
+      /master|mba|phd|ph\.d|doctorate|diploma|ماجستير|دكتوراه|دبلوم|\bsap\b|\boracle\b|\bpython\b|\bjava\b|\bc\+\+\b|\bkubernetes\b|medical license|nursing|5\+\s*years|6\+\s*years|7\+\s*years|8\+\s*years|10\+\s*years/.test(
+        lbl
+      )
+    ) {
+      return { id: field.id, canAnswer: true, value: noOpt };
+    }
+    return null;
+  }
+
+  if (field.kind !== 'textarea' && field.kind !== 'text') return null;
+
   const cleanCompany =
     company && !/شركة على لنكد إن|greenhouse|lever|workday/i.test(company)
       ? company.trim()
@@ -671,9 +808,9 @@ export function resolveOfflineCvFallback(
     return { id: field.id, canAnswer: true, value: text };
   }
 
-  // Good fit / Why hire / Tell us about yourself / Cover letter / Strengths
+  // Good fit / Why hire / Tell us about yourself / Cover letter / Strengths / Additional info
   if (
-    /good fit|right fit|great fit|why\s+(?:should\s+we\s+)?hire|why\s+you\b|about\s+yourself|introduce\s+yourself|cover\s+letter|your\s+background|qualifications|strengths|لماذا\s+ترى\s+نفسك|حدثنا\s+عن\s+نفسك|نبذة\s+عنك|رسالة\s+تغطية|مؤهلاتك/.test(
+    /good fit|right fit|great fit|why\s+(?:should\s+we\s+)?hire|why\s+you\b|about\s+yourself|introduce\s+yourself|cover\s+letter|your\s+background|qualifications|strengths|additional information|anything else|summary|لماذا\s+ترى\s+نفسك|حدثنا\s+عن\s+نفسك|نبذة\s+عنك|رسالة\s+تغطية|مؤهلاتك|معلومات إضافية/.test(
       lbl
     )
   ) {

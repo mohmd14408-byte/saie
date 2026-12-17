@@ -151,6 +151,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
   const lastHeartbeatRef = useRef<number>(0);
   const submitClickedRef = useRef<boolean>(false);
   const agentPendingRef = useRef<boolean>(false);
+  const otpPendingRef = useRef<boolean>(false);
   const pausedForCaptchaRef = useRef<boolean>(false);
   const externalApplyClickedRef = useRef<{ url?: string; resolvedJobId?: string } | null>(null);
   const lastLoadedUrlRef = useRef<string>('');
@@ -335,6 +336,32 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
+      if (msg.type === 'OTP_REQUIRED') {
+        otpPendingRef.current = true;
+        lastHeartbeatRef.current = Date.now();
+        setStatusMessage(
+          'مطلوب رمز التحقق (OTP) — اضغط الكود الظاهر على الكيبورد الآن وسيكمل سعي التقديم تلقائياً'
+        );
+        try {
+          Notifications.scheduleNotificationAsync({
+            content: {
+              title: 'سعي — رمز تحقق مطلوب (OTP)',
+              body: 'اضغط الكود الظاهر على الكيبورد لإكمال التقديم والضغط على إرسال تلقائياً',
+              sound: 'default',
+            },
+            trigger: null,
+          }).catch(() => {});
+        } catch {}
+        return;
+      }
+
+      if (msg.type === 'OTP_FILLED') {
+        otpPendingRef.current = false;
+        lastHeartbeatRef.current = Date.now();
+        setStatusMessage('تم استلام رمز التحقق — جاري إكمال التقديم والضغط على إرسال...');
+        return;
+      }
+
       // 2-way AI Form Agent bridge: answer questions and resolve directly inside the live WebView!
       if (msg.type === 'FORM_QUESTIONS_REQUEST') {
         debugLog('bridge', 'FORM_QUESTIONS_REQUEST', { id: msg.requestId, fields: msg.fields.length });
@@ -451,6 +478,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         activeRunIdRef.current = runId;
         submitClickedRef.current = false;
         agentPendingRef.current = false;
+        otpPendingRef.current = false;
         externalApplyClickedRef.current = null;
         lastHeartbeatRef.current = Date.now();
         let resumes = 0;
@@ -461,14 +489,15 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
           pendingMsgResolverRef.current = null;
           activeRunIdRef.current = null;
           agentPendingRef.current = false;
+          otpPendingRef.current = false;
           externalApplyClickedRef.current = null;
           resolve(msg);
         };
 
-        // Inactivity watchdog: a long multi-step form is fine as long as the page script or AI agent is alive
+        // Inactivity watchdog: a long multi-step form is fine as long as the page script, AI agent, or OTP wait is alive
         const startedAt = Date.now();
         const watchdog = setInterval(() => {
-          if (agentPendingRef.current) {
+          if (agentPendingRef.current || otpPendingRef.current) {
             lastHeartbeatRef.current = Date.now();
             return;
           }
