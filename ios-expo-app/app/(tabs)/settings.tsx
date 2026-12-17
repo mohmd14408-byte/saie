@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
+  Alert,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -19,11 +20,17 @@ export default function SettingsScreen() {
   const { t } = useTranslation();
   const { settings, updateSettings } = useRunContext();
   const [savedNotice, setSavedNotice] = useState(false);
+  const testVersion = useRef(0);
   const [testingAgent, setTestingAgent] = useState(false);
   const [agentTestResult, setAgentTestResult] = useState<{
     ok: boolean;
     message: string;
   } | null>(null);
+
+  const clearAgentResult = () => {
+    testVersion.current += 1;
+    setAgentTestResult(null);
+  };
 
   const {
     control,
@@ -38,21 +45,41 @@ export default function SettingsScreen() {
 
   useEffect(() => {
     reset(settings);
+    testVersion.current += 1;
+    setAgentTestResult(null);
   }, [reset, settings]);
 
   const onSubmit = async (data: AppSettings) => {
-    await updateSettings(data);
+    try {
+      await updateSettings(data);
+    } catch {
+      Alert.alert('تعذر حفظ الإعدادات', 'تحقق من توفر التخزين الآمن وحاول مرة أخرى.');
+      return;
+    }
+    clearAgentResult();
     setSavedNotice(true);
     setTimeout(() => setSavedNotice(false), 2400);
   };
 
   const handleTestAgent = async () => {
+    const version = ++testVersion.current;
     setTestingAgent(true);
     setAgentTestResult(null);
     const currentUrl = getValues('aiAgentUrl');
-    const result = await testAiAgentConnection(currentUrl);
-    setAgentTestResult({ ok: result.ok, message: result.message });
-    setTestingAgent(false);
+    const currentGroqKey = getValues('groqApiKey');
+    const provider = currentGroqKey?.trim() ? 'Groq' : 'Gemini';
+    try {
+      const result = await testAiAgentConnection(currentUrl, currentGroqKey);
+      if (version === testVersion.current) {
+        setAgentTestResult({ ok: result.ok, message: provider + ' — ' + result.message });
+      }
+    } catch {
+      if (version === testVersion.current) {
+        setAgentTestResult({ ok: false, message: 'تعذر اختبار الاتصال عبر ' + provider });
+      }
+    } finally {
+      setTestingAgent(false);
+    }
   };
 
   return (
@@ -176,6 +203,29 @@ export default function SettingsScreen() {
         <View style={styles.divider} />
 
         <View style={styles.field}>
+          <Text style={styles.label}>مفتاح Groq API (مباشر وسريع — مجاني)</Text>
+          <Controller
+            control={control}
+            name="groqApiKey"
+            render={({ field: { onChange, value } }) => (
+              <TextInput
+                style={styles.input}
+                value={value}
+                onChangeText={(text) => { clearAgentResult(); onChange(text); }}
+                placeholder="gsk_..."
+                autoCapitalize="none"
+                autoCorrect={false}
+                secureTextEntry={true}
+                textAlign="left"
+              />
+            )}
+          />
+          <Text style={styles.switchDesc}>
+            عند إضافة المفتاح تُرسل الأسئلة غير المحسومة وبيانات السيرة إلى Groq. عند فشل الاتصال أو غياب المفتاح يُستخدم خادم Gemini.
+          </Text>
+        </View>
+
+        <View style={styles.field}>
           <Text style={styles.label}>رابط خادم الوكيل الذكي المنشور (بعد Publish)</Text>
           <Controller
             control={control}
@@ -184,7 +234,7 @@ export default function SettingsScreen() {
               <TextInput
                 style={styles.input}
                 value={value}
-                onChangeText={onChange}
+                onChangeText={(text) => { clearAgentResult(); onChange(text); }}
                 keyboardType="url"
                 autoCapitalize="none"
                 autoCorrect={false}
@@ -199,7 +249,7 @@ export default function SettingsScreen() {
             style={styles.testButton}
           >
             <Text style={styles.testButtonText}>
-              {testingAgent ? 'جاري اختبار الاتصال...' : 'اختبار اتصال الوكيل الذكي (Gemini)'}
+              {testingAgent ? 'جاري اختبار الاتصال...' : 'اختبار اتصال الوكيل الذكي'}
             </Text>
           </Pressable>
           {agentTestResult && (
