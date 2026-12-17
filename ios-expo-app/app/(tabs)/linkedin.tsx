@@ -124,6 +124,8 @@ export default function LinkedInScreen() {
   const [webViewSource, setWebViewSource] = useState<{ uri: string }>(
     INITIAL_WEBVIEW_SOURCE
   );
+  const [webViewVersion, setWebViewVersion] = useState(0);
+  const recoveringRef = useRef(false);
   const webViewRef = useRef<WebView | null>(null);
   const webViewWrapRef = useRef<View | null>(null);
   const currentUrlRef = useRef<string>(LINKEDIN_URLS.login);
@@ -138,14 +140,11 @@ export default function LinkedInScreen() {
     currentJobTitle,
     countdownSeconds,
     isFillingManualForm,
-    pausedJob,
     registerWebViewDriver,
     handleWebViewMessage,
     handleWebViewLoadEnd,
     handleContentProcessTerminated,
     startBatch,
-    retryPausedJob,
-    skipPausedJob,
     fillCurrentPageWithAi,
     stopBatch,
   } = useRunContext();
@@ -153,7 +152,6 @@ export default function LinkedInScreen() {
   const isRunning =
     phase === 'searching' ||
     phase === 'processing' ||
-    phase === 'paused_manual' ||
     phase === 'waiting_delay';
 
   /**
@@ -190,7 +188,7 @@ export default function LinkedInScreen() {
         const cur = currentUrlRef.current;
         const isSameOriginLinkedIn =
           isTrustedLinkedInUrl(cur) && isTrustedLinkedInUrl(url);
-        if (isSameOriginLinkedIn) {
+        if (isSameOriginLinkedIn && !recoveringRef.current) {
           // Same-origin LinkedIn navigation keeps SPA cookies/state fast and never triggers Universal Links
           webViewRef.current?.injectJavaScript(
             `window.location.assign(${JSON.stringify(url)}); true;`
@@ -261,6 +259,7 @@ export default function LinkedInScreen() {
   const handleNavigationChange = (navState: WebViewNavigation) => {
     if (!navState.url || !/^https?:\/\//i.test(navState.url)) return;
     setCanGoBack(Boolean(navState.canGoBack));
+    if (currentUrlRef.current !== navState.url) handleWebViewLoadEnd(navState.url, true);
     // Only commit currentUrl when page finished loading OR when moving to an external site,
     // so an intercepted/aborted LinkedIn link never hides the external-site banner while still on an ATS
     if (!navState.loading || !isTrustedLinkedInUrl(navState.url)) {
@@ -305,33 +304,7 @@ export default function LinkedInScreen() {
           <SessionStatusBar state={sessionState} />
         )}
 
-        {pausedJob ? (
-          <View style={styles.pausedBar}>
-            <View style={styles.pausedTextWrap}>
-              <Text style={styles.pausedTitle} numberOfLines={1}>
-                توقف مؤقت: {pausedJob.title}
-              </Text>
-              <Text style={styles.pausedReason} numberOfLines={3}>
-                {pausedJob.errorCode ? `[${pausedJob.errorCode}] ` : ''}
-                {pausedJob.reason}
-                {pausedJob.questionLabel && !pausedJob.reason.includes(pausedJob.questionLabel)
-                  ? ` — السؤال: «${pausedJob.questionLabel}»`
-                  : ''}
-              </Text>
-            </View>
-            <View style={styles.pausedActionsRow}>
-              <Pressable onPress={retryPausedJob} style={styles.retryPausedButton}>
-                <Text style={styles.retryPausedButtonText}>إعادة المحاولة</Text>
-              </Pressable>
-              <Pressable onPress={skipPausedJob} style={styles.skipPausedButton}>
-                <Text style={styles.skipPausedButtonText}>تخطي الوظيفة</Text>
-              </Pressable>
-              <Pressable onPress={() => stopBatch()} style={styles.stopSmallButton}>
-                <Text style={styles.stopSmallText}>إيقاف</Text>
-              </Pressable>
-            </View>
-          </View>
-        ) : (isRunning || isFillingManualForm || Boolean(statusMessage)) ? (
+        {(isRunning || isFillingManualForm || Boolean(statusMessage)) ? (
           <View style={styles.runningBar}>
             <View style={styles.runningTextWrap}>
               {currentJobTitle ? (
@@ -435,6 +408,7 @@ export default function LinkedInScreen() {
       {/* Persistent Native iOS WKWebView */}
       <View ref={webViewWrapRef} collapsable={false} style={styles.webViewWrapper}>
         <WebView
+          key={webViewVersion}
           ref={webViewRef}
           source={webViewSource}
           originWhitelist={['https://*', 'http://*', 'about:*', 'blob:*', 'data:*']}
@@ -448,7 +422,7 @@ export default function LinkedInScreen() {
           setSupportMultipleWindows={false}
           pullToRefreshEnabled={false}
           bounces={false}
-          allowsBackForwardNavigationGestures={!isRunning && !pausedJob}
+          allowsBackForwardNavigationGestures={!isRunning}
           keyboardDisplayRequiresUserAction={false}
           startInLoadingState={true}
           onNavigationStateChange={handleNavigationChange}
@@ -470,16 +444,34 @@ export default function LinkedInScreen() {
           onLoadEnd={(event) => {
             const loadedUrl = event.nativeEvent?.url;
             if (loadedUrl && /^https?:\/\//i.test(loadedUrl)) {
+              recoveringRef.current = false;
               currentUrlRef.current = loadedUrl;
               setCurrentUrl(loadedUrl);
               handleWebViewLoadEnd(loadedUrl);
             }
           }}
-          onError={(e) => debugLog('webview.error', e.nativeEvent.description)}
+          onError={(e) => {
+            const { description, code } = e.nativeEvent;
+            debugLog('webview.error', description);
+            if (isRunning && code !== -999 && code !== 102) handleWebViewMessage(JSON.stringify({
+              type: 'JOB_FAILED', errorCode: 'WEBVIEW_' + code, reason: description
+            }));
+          }}
           onHttpError={(e) => debugLog('webview.http', String(e.nativeEvent.statusCode))}
           onContentProcessDidTerminate={() => {
-            // NEVER auto-reload or silently skip when iOS kills WKWebView WebContent process!
             handleContentProcessTerminated();
+            // A new native view works even when the old content process cannot execute JS.
+            // Do not replay the previous company's form or a pending POST.
+            const target = !isRunning && isTrustedLinkedInUrl(currentUrlRef.current)
+              ? currentUrlRef.current
+              : LINKEDIN_URLS.jobs;
+            recoveringRef.current = true;
+            currentUrlRef.current = target;
+            lastSourceUriRef.current = target;
+            setCanGoBack(false);
+            setCurrentUrl(target);
+            setWebViewSource({ uri: target });
+            setWebViewVersion((version) => version + 1);
           }}
           onMessage={(event) => {
             if (event.nativeEvent?.data) {
@@ -624,59 +616,6 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     color: '#065f46',
     textAlign: 'right',
-  },
-  pausedBar: {
-    gap: 8,
-    backgroundColor: '#fffbeb',
-    borderWidth: 1,
-    borderColor: '#fcd34d',
-    borderRadius: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-  },
-  pausedTextWrap: {
-    gap: 3,
-  },
-  pausedTitle: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: '#92400e',
-    textAlign: 'right',
-  },
-  pausedReason: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: '#78350f',
-    textAlign: 'right',
-    lineHeight: 17,
-  },
-  pausedActionsRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 8,
-    justifyContent: 'flex-end',
-  },
-  retryPausedButton: {
-    backgroundColor: '#059669',
-    borderRadius: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-  },
-  retryPausedButtonText: {
-    color: '#ffffff',
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  skipPausedButton: {
-    backgroundColor: '#d97706',
-    borderRadius: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-  },
-  skipPausedButtonText: {
-    color: '#ffffff',
-    fontSize: 12,
-    fontWeight: '700',
   },
   stopSmallButton: {
     backgroundColor: '#be123c',
