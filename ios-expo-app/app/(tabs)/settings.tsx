@@ -21,9 +21,11 @@ export default function SettingsScreen() {
   const { settings, updateSettings } = useRunContext();
   const [savedNotice, setSavedNotice] = useState(false);
   const testVersion = useRef(0);
-  const [testingAgent, setTestingAgent] = useState(false);
+  const [testingAgent, setTestingAgent] = useState<'Groq' | 'Gemini' | null>(null);
   const [agentTestResult, setAgentTestResult] = useState<{
+    provider: 'Groq' | 'Gemini';
     ok: boolean;
+    warning?: boolean;
     message: string;
   } | null>(null);
 
@@ -61,26 +63,57 @@ export default function SettingsScreen() {
     setTimeout(() => setSavedNotice(false), 2400);
   };
 
-  const handleTestAgent = async () => {
+  const handleTestAgent = async (provider: 'Groq' | 'Gemini') => {
     const version = ++testVersion.current;
-    setTestingAgent(true);
-    setAgentTestResult(null);
     const currentUrl = getValues('aiAgentUrl');
-    const currentGroqKey = getValues('groqApiKey');
-    const provider = currentGroqKey?.trim() ? 'Groq' : 'Gemini';
+    const currentGroqKey = provider === 'Groq' ? getValues('groqApiKey')?.trim() : '';
+    if (provider === 'Groq' && !currentGroqKey) {
+      setAgentTestResult({ provider, ok: false, message: 'أدخل مفتاح Groq أولاً لاختبار الاتصال المباشر.' });
+      return;
+    }
+    setTestingAgent(provider);
+    setAgentTestResult(null);
     try {
       const result = await testAiAgentConnection(currentUrl, currentGroqKey);
       if (version === testVersion.current) {
-        setAgentTestResult({ ok: result.ok, message: provider + ' — ' + result.message });
+        setAgentTestResult({ provider, ok: result.ok, warning: result.warning === true, message: result.message });
       }
     } catch {
       if (version === testVersion.current) {
-        setAgentTestResult({ ok: false, message: 'تعذر اختبار الاتصال عبر ' + provider });
+        setAgentTestResult({ provider, ok: false, message: 'تعذر اختبار الاتصال عبر ' + provider });
       }
     } finally {
-      setTestingAgent(false);
+      setTestingAgent(null);
     }
   };
+
+  const connectionTest = (provider: 'Groq' | 'Gemini') => (
+    <>
+      <Pressable
+        accessibilityRole="button"
+        disabled={testingAgent !== null}
+        onPress={() => handleTestAgent(provider)}
+        style={[styles.testButton, testingAgent !== null && { opacity: 0.65 }]}
+      >
+        <Text style={styles.testButtonText}>
+          {testingAgent === provider ? 'جارٍ اختبار الاتصال…' :
+            provider === 'Groq' ? 'اختبار اتصال Groq مباشرة' : 'اختبار خادم Gemini الاحتياطي'}
+        </Text>
+      </Pressable>
+      {agentTestResult?.provider === provider && (
+        <Text
+          accessibilityLiveRegion="polite"
+          style={[
+            styles.testResultText,
+            agentTestResult.ok ? styles.testResultOk :
+              agentTestResult.warning ? styles.testResultWarning : styles.testResultFail,
+          ]}
+        >
+          {agentTestResult.message}
+        </Text>
+      )}
+    </>
+  );
 
   return (
     <ScrollView
@@ -208,20 +241,32 @@ export default function SettingsScreen() {
             control={control}
             name="groqApiKey"
             render={({ field: { onChange, value } }) => (
-              <TextInput
-                style={styles.input}
-                value={value}
-                onChangeText={(text) => { clearAgentResult(); onChange(text); }}
-                placeholder="gsk_..."
-                autoCapitalize="none"
-                autoCorrect={false}
-                secureTextEntry={true}
-                textAlign="left"
-              />
+              <>
+                <TextInput
+                  style={styles.input}
+                  value={value}
+                  onChangeText={(text) => { clearAgentResult(); onChange(text); }}
+                  placeholder="gsk_..."
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  secureTextEntry={true}
+                  textAlign="left"
+                />
+                <Text style={styles.switchDesc}>
+                  {value?.trim()
+                    ? value.trim() === settings.groqApiKey?.trim()
+                      ? 'المفتاح موجود ويطابق الإعدادات المحفوظة.'
+                      : 'المفتاح موجود في الخانة. احفظ الإعدادات للاحتفاظ به.'
+                    : settings.groqApiKey?.trim()
+                      ? 'الخانة فارغة. حفظ الإعدادات سيحذف المفتاح المحفوظ.'
+                      : 'لم تُدخل مفتاح Groq بعد.'}
+                </Text>
+              </>
             )}
           />
+          {connectionTest('Groq')}
           <Text style={styles.switchDesc}>
-            عند إضافة المفتاح تُرسل الأسئلة غير المحسومة وبيانات السيرة إلى Groq. عند فشل الاتصال أو غياب المفتاح يُستخدم خادم Gemini.
+            الاختبار يستخدم بيانات تجريبية. أثناء التقديم تُرسل الأسئلة غير المحسومة وبيانات السيرة إلى Groq عند إضافة المفتاح. عند تعذر الاتصال أو غياب المفتاح يُستخدم خادم Gemini.
           </Text>
         </View>
 
@@ -243,25 +288,7 @@ export default function SettingsScreen() {
               />
             )}
           />
-          <Pressable
-            disabled={testingAgent}
-            onPress={handleTestAgent}
-            style={styles.testButton}
-          >
-            <Text style={styles.testButtonText}>
-              {testingAgent ? 'جاري اختبار الاتصال...' : 'اختبار اتصال الوكيل الذكي'}
-            </Text>
-          </Pressable>
-          {agentTestResult && (
-            <Text
-              style={[
-                styles.testResultText,
-                agentTestResult.ok ? styles.testResultOk : styles.testResultFail,
-              ]}
-            >
-              {agentTestResult.message}
-            </Text>
-          )}
+          {connectionTest('Gemini')}
         </View>
 
         <View style={styles.divider} />
@@ -713,19 +740,19 @@ const styles = StyleSheet.create({
   },
   testButton: {
     marginTop: 4,
-    minHeight: 40,
+    minHeight: 46,
     borderRadius: 10,
     borderWidth: 1,
-    borderColor: '#0f172a',
-    backgroundColor: '#f1f5f9',
+    borderColor: '#075985',
+    backgroundColor: '#075985',
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: 12,
   },
   testButtonText: {
-    fontSize: 13,
+    fontSize: 15,
     fontWeight: '700',
-    color: '#0f172a',
+    color: '#ffffff',
   },
   testResultText: {
     fontSize: 12,
@@ -735,6 +762,9 @@ const styles = StyleSheet.create({
   },
   testResultOk: {
     color: '#047857',
+  },
+  testResultWarning: {
+    color: '#92400e',
   },
   testResultFail: {
     color: '#be123c',
