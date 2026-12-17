@@ -347,15 +347,51 @@ export function resolveKnownProfileField(
     };
   }
 
-  // City / Location / Commute / Onsite
-  if (/city|location|المدينة|مقر السكن|أين تسكن|تعيش/.test(lbl) && field.kind === 'text') {
-    return {
-      id: field.id,
-      canAnswer: true,
-      value: /[\u0600-\u06FF]/.test(field.label)
-        ? settings.city || 'الرياض'
-        : 'Riyadh, Saudi Arabia',
-    };
+  // Country (Greenhouse/Lever/Workday Country dropdown or combobox)
+  if (
+    /\bcountry\b|country\/region|الدولة|البلد|بلد الإقامة/.test(lbl) &&
+    !/nationality|الجنسية/.test(lbl)
+  ) {
+    if (field.kind === 'select' || field.kind === 'radio') {
+      const matched = pickMatchingOption(opts, [
+        /saudi arabia|المملكة العربية السعودية|السعودية|\bksa\b|\+966/i,
+      ]);
+      if (matched) return { id: field.id, canAnswer: true, value: matched };
+    }
+    if (field.kind === 'combobox') {
+      const matched = pickMatchingOption(opts, [
+        /saudi arabia|المملكة العربية السعودية|السعودية|\bksa\b|\+966/i,
+      ]);
+      return {
+        id: field.id,
+        canAnswer: true,
+        value: matched || (isArabicLabel ? 'المملكة العربية السعودية' : 'Saudi Arabia'),
+      };
+    }
+    if (field.kind === 'text') {
+      return {
+        id: field.id,
+        canAnswer: true,
+        value: isArabicLabel ? 'المملكة العربية السعودية' : 'Saudi Arabia',
+      };
+    }
+  }
+
+  // City / Location / Commute / Onsite (supports text, combobox autocomplete, and select)
+  if (/city|location|المدينة|مقر السكن|أين تسكن|تعيش/.test(lbl)) {
+    if (field.kind === 'select' || field.kind === 'radio') {
+      const matched = pickMatchingOption(opts, [/riyadh|الرياض/i, /saudi|السعودية/i]);
+      if (matched) return { id: field.id, canAnswer: true, value: matched };
+    }
+    if (field.kind === 'text' || field.kind === 'combobox') {
+      return {
+        id: field.id,
+        canAnswer: true,
+        value: isArabicLabel
+          ? settings.city || 'الرياض'
+          : 'Riyadh, Saudi Arabia',
+      };
+    }
   }
 
   // Saudi Nationality / Authorized to work in Saudi Arabia / Sponsorship
@@ -577,20 +613,75 @@ export async function answerFormQuestionsWithAgent(params: {
     };
   } catch (error) {
     debugLog('agent', 'FAILED', { error: String(error), ms: Date.now() - startedAt });
-    // Graceful fallback: return any locally-resolved answers and mark AI-needed ones clearly
+    // Graceful fallback: use truthful CV-grounded local responses for standard motivation/fit questions
+    // when the remote Gemini server is temporarily unreachable, and leave unknown fields for the user.
     for (const f of remainingForAi) {
-      resolvedMap.set(f.id, {
-        id: f.id,
-        canAnswer: false,
-        value: '',
-        skipReason: `تعذر الاتصال بخادم الوكيل الذكي للإجابة على: ${f.label.slice(0, 60)}`,
-      });
+      const offlineAns = resolveOfflineCvFallback(f, jobTitle, company);
+      if (offlineAns) {
+        resolvedMap.set(f.id, offlineAns);
+      } else {
+        resolvedMap.set(f.id, {
+          id: f.id,
+          canAnswer: false,
+          value: '',
+          skipReason: `تعذر الاتصال بخادم الوكيل الذكي للإجابة على: ${f.label.slice(0, 60)}`,
+        });
+      }
     }
 
     return {
       answers: fields.map((f) => resolvedMap.get(f.id)!),
       source: 'local',
-      errorNote: 'تعذر الوصول إلى خادم الوكيل الذكي مؤقتاً — تم استخدام الإجابات الثابتة فقط.',
+      errorNote: 'تعذر الوصول إلى خادم الوكيل الذكي مؤقتاً — تم استخدام الإجابات الثابتة وملخص السيرة.',
     };
   }
+}
+
+/**
+ * Truthful, strictly CV-grounded offline fallback used ONLY when the remote Gemini
+ * server cannot be reached. Covers common open-ended motivation / role-fit questions
+ * using Mohammed's actual degree, experience, and skills from FIXED_CV_SUMMARY.
+ */
+export function resolveOfflineCvFallback(
+  field: FormQuestionField,
+  jobTitle: string,
+  company: string
+): FormQuestionAnswer | null {
+  if (field.kind !== 'textarea' && field.kind !== 'text') return null;
+  const lbl = field.label.toLowerCase();
+  const isArabic = /[\u0600-\u06FF]/.test(field.label);
+  const cleanCompany =
+    company && !/شركة على لنكد إن|greenhouse|lever|workday/i.test(company)
+      ? company.trim()
+      : '';
+  const cleanRole =
+    jobTitle && !/وظيفة على لنكد إن|طلب توظيف/i.test(jobTitle)
+      ? jobTitle.trim()
+      : 'this role';
+
+  // Motivation / Why join [company] / Why interested
+  if (
+    /motivat|why\s+(?:do you\s+)?(?:want\s+to\s+)?join|why\s+are\s+you\s+interested|why\s+this\s+(?:company|role|position)|لماذا\s+ترغب|ما\s+الذي\s+يحفزك|لماذا\s+اخترت|سبب\s+اهتمامك/.test(
+      lbl
+    )
+  ) {
+    const text = isArabic
+      ? `أتطلع للانضمام${cleanCompany ? ` إلى ${cleanCompany}` : ''} للمساهمة بخبرتي في عمليات الموارد البشرية والتوظيف وتهيئة الموظفين الجدد، وتطوير مسيرتي المهنية في بيئة عمل احترافية وديناميكية في الرياض.`
+      : `I am motivated to join${cleanCompany ? ` ${cleanCompany}` : ' your team'} to contribute my background in HR operations, recruitment, and onboarding while growing professionally in a dynamic organization in Riyadh. My Bachelor's degree in Human Resources and hands-on HR experience align strongly with the team's people-focused goals.`;
+    return { id: field.id, canAnswer: true, value: text };
+  }
+
+  // Good fit / Why hire / Tell us about yourself / Cover letter / Strengths
+  if (
+    /good fit|right fit|great fit|why\s+(?:should\s+we\s+)?hire|why\s+you\b|about\s+yourself|introduce\s+yourself|cover\s+letter|your\s+background|qualifications|strengths|لماذا\s+ترى\s+نفسك|حدثنا\s+عن\s+نفسك|نبذة\s+عنك|رسالة\s+تغطية|مؤهلاتك/.test(
+      lbl
+    )
+  ) {
+    const text = isArabic
+      ? `أحمل بكالوريوس الموارد البشرية من جامعة المجمعة وأدرس حالياً شهادة CIPD Level 3، ولدي خبرة عملية كمساعد موارد بشرية في الرياض في التوظيف، تهيئة الموظفين، إدارة السجلات، وأنظمة HRIS وExcel، مما يؤهلني لدعم الفريق بفعالية في هذا الدور.`
+      : `I hold a Bachelor's degree in Human Resources from Majmaah University and am currently pursuing CIPD Level 3 in People Practice. With practical HR Assistant experience in Riyadh covering recruitment, onboarding, HR operations, HRIS, and Excel reporting, I can add immediate value to ${cleanRole}.`;
+    return { id: field.id, canAnswer: true, value: text };
+  }
+
+  return null;
 }

@@ -94,6 +94,16 @@ const STEALTH_PRELOAD_SCRIPT = `(function() {
       return opts;
     };
   } catch(e) {}
+
+  // 7. Block custom app-scheme popups (linkedin://, itms-apps://, apps.apple.com) from kicking out to native apps
+  try {
+    const origOpen = window.open;
+    window.open = function(url) {
+      if (typeof url === 'string' && !/^https?:\/\//i.test(url)) return null;
+      if (typeof url === 'string' && /^https?:\/\/(apps|itunes)\.apple\.com\//i.test(url)) return null;
+      return origOpen ? origOpen.apply(window, arguments) : null;
+    };
+  } catch(e) {}
 })();
 true;`;
 
@@ -116,6 +126,8 @@ export default function LinkedInScreen() {
   );
   const webViewRef = useRef<WebView | null>(null);
   const webViewWrapRef = useRef<View | null>(null);
+  const currentUrlRef = useRef<string>(LINKEDIN_URLS.login);
+  const lastSourceUriRef = useRef<string>(LINKEDIN_URLS.login);
 
   const {
     settings,
@@ -139,34 +151,56 @@ export default function LinkedInScreen() {
     phase === 'processing' ||
     phase === 'waiting_delay';
 
+  /**
+   * Navigates WKWebView via native `source={{ uri }}` (Obj-C `[WKWebView loadRequest:]`).
+   * CRITICAL on iOS: native `loadRequest:` produces `WKNavigationTypeOther` which NEVER
+   * triggers iOS Universal Links (so returning from Greenhouse/Workday to linkedin.com
+   * stays inside Sai instead of launching the native LinkedIn iOS app!).
+   */
+  const loadUrlNatively = (targetUrl: string) => {
+    let navUrl = targetUrl;
+    if (navUrl === lastSourceUriRef.current) {
+      const sep = navUrl.includes('?') ? '&' : '?';
+      navUrl = `${navUrl}${sep}sai_r=${Date.now()}`;
+    }
+    lastSourceUriRef.current = navUrl;
+    debugLog('webview.nativeLoad', navUrl.slice(0, 160));
+    setWebViewSource({ uri: navUrl });
+  };
+
   const navigateOrReloadUrl = (targetUrl: string) => {
     setSessionState('loading');
     const isJobsHome = targetUrl === LINKEDIN_URLS.jobs;
     const navUrl = isJobsHome
       ? `${LINKEDIN_URLS.jobs}?sai_r=${Date.now()}`
       : targetUrl;
+    currentUrlRef.current = targetUrl;
     setCurrentUrl(targetUrl);
-    // Update WebView source URI directly AND inject top-frame assign so even a frozen/CSP external site navigates back immediately
-    setWebViewSource({ uri: navUrl });
-    webViewRef.current?.injectJavaScript(
-      `try { window.top.location.href = ${JSON.stringify(navUrl)}; } catch (e) { window.location.assign(${JSON.stringify(navUrl)}); } true;`
-    );
+    loadUrlNatively(navUrl);
   };
 
   useEffect(() => {
     registerWebViewDriver({
       navigate: (url: string) => {
-        webViewRef.current?.injectJavaScript(
-          `try { window.top.location.href = ${JSON.stringify(url)}; } catch (e) { window.location.assign(${JSON.stringify(url)}); } true;`
-        );
+        const cur = currentUrlRef.current;
+        const isSameOriginLinkedIn =
+          isTrustedLinkedInUrl(cur) && isTrustedLinkedInUrl(url);
+        if (isSameOriginLinkedIn) {
+          // Same-origin LinkedIn navigation keeps SPA cookies/state fast and never triggers Universal Links
+          webViewRef.current?.injectJavaScript(
+            `window.location.assign(${JSON.stringify(url)}); true;`
+          );
+        } else {
+          // Cross-origin navigation (especially External ATS -> LinkedIn!) MUST use native loadRequest
+          // so iOS Universal Links never jump out to the native LinkedIn app
+          loadUrlNatively(url);
+        }
       },
       returnToLinkedIn: () => {
         const navUrl = `${LINKEDIN_URLS.jobs}?sai_r=${Date.now()}`;
+        currentUrlRef.current = LINKEDIN_URLS.jobs;
         setCurrentUrl(LINKEDIN_URLS.jobs);
-        setWebViewSource({ uri: navUrl });
-        webViewRef.current?.injectJavaScript(
-          `try { window.top.location.href = ${JSON.stringify(navUrl)}; } catch (e) { window.location.assign(${JSON.stringify(navUrl)}); } true;`
-        );
+        loadUrlNatively(navUrl);
       },
       inject: (script: string) => {
         webViewRef.current?.injectJavaScript(script);
@@ -220,9 +254,14 @@ export default function LinkedInScreen() {
   }, [registerWebViewDriver]);
 
   const handleNavigationChange = (navState: WebViewNavigation) => {
-    if (!navState.url) return;
-    setCurrentUrl(navState.url);
+    if (!navState.url || !/^https?:\/\//i.test(navState.url)) return;
     setCanGoBack(Boolean(navState.canGoBack));
+    // Only commit currentUrl when page finished loading OR when moving to an external site,
+    // so an intercepted/aborted LinkedIn link never hides the external-site banner while still on an ATS
+    if (!navState.loading || !isTrustedLinkedInUrl(navState.url)) {
+      currentUrlRef.current = navState.url;
+      setCurrentUrl(navState.url);
+    }
     if (!isTrustedLinkedInUrl(navState.url)) {
       // Navigating to an external company career site does not invalidate the LinkedIn session
       return;
@@ -367,6 +406,7 @@ export default function LinkedInScreen() {
         <WebView
           ref={webViewRef}
           source={webViewSource}
+          originWhitelist={['https://*', 'http://*', 'about:*', 'blob:*', 'data:*']}
           userAgent={IOS_MOBILE_SAFARI_UA}
           injectedJavaScriptBeforeContentLoaded={STEALTH_PRELOAD_SCRIPT}
           injectedJavaScriptForMainFrameOnly={false}
@@ -381,17 +421,24 @@ export default function LinkedInScreen() {
           onOpenWindow={(syntheticEvent) => {
             const targetUrl = syntheticEvent.nativeEvent?.targetUrl;
             if (targetUrl && /^https?:\/\//i.test(targetUrl)) {
+              if (
+                /^https?:\/\/(apps|itunes)\.apple\.com\//i.test(targetUrl) ||
+                /^https?:\/\/([a-z0-9-]+\.)?linkedin\.com\/(m\/app|app-download|mobile-app|get-app)/i.test(targetUrl)
+              ) {
+                return;
+              }
               if (!isRunning || settings.includeExternalJobs || isTrustedLinkedInUrl(targetUrl)) {
                 debugLog('webview.openWindow', targetUrl.slice(0, 160));
-                webViewRef.current?.injectJavaScript(
-                  `window.location.assign(${JSON.stringify(targetUrl)}); true;`
-                );
+                loadUrlNatively(targetUrl);
               }
             }
           }}
           onLoadEnd={(event) => {
-            if (event.nativeEvent?.url) {
-              handleWebViewLoadEnd(event.nativeEvent.url);
+            const loadedUrl = event.nativeEvent?.url;
+            if (loadedUrl && /^https?:\/\//i.test(loadedUrl)) {
+              currentUrlRef.current = loadedUrl;
+              setCurrentUrl(loadedUrl);
+              handleWebViewLoadEnd(loadedUrl);
             }
           }}
           onError={(e) => debugLog('webview.error', e.nativeEvent.description)}
@@ -406,16 +453,52 @@ export default function LinkedInScreen() {
             }
           }}
           onShouldStartLoadWithRequest={(request) => {
+            const url = request.url || '';
+            // 1. Block ALL non-HTTP(S) custom app schemes (linkedin://, itms-apps://, intent://, etc.)
+            //    even inside hidden subframes so iOS can NEVER jump out to the native LinkedIn app
+            if (!/^(https?|about|blob|data):/i.test(url)) {
+              debugLog('webview.blockScheme', url.slice(0, 120));
+              return false;
+            }
+            // 2. Block App Store and LinkedIn "Open in App" trampoline URLs in any frame
+            if (
+              /^https?:\/\/(apps|itunes)\.apple\.com\//i.test(url) ||
+              /^https?:\/\/([a-z0-9-]+\.)?linkedin\.com\/(m\/app|app-download|mobile-app|get-app)/i.test(url)
+            ) {
+              debugLog('webview.blockAppLink', url.slice(0, 120));
+              return false;
+            }
             if (!request.isTopFrame) return true;
+
+            // 3. iOS Universal Link Shield:
+            //    When currently on an external ATS (e.g. Greenhouse), ANY web-initiated link/redirect
+            //    back to linkedin.com triggers iOS Universal Links and launches the native LinkedIn app.
+            //    Cancel it and load via native loadRequest (or drop accidental "Apply with LinkedIn" detours during batch).
+            if (
+              isTrustedLinkedInUrl(url) &&
+              !isTrustedLinkedInUrl(currentUrlRef.current) &&
+              request.navigationType !== 'other'
+            ) {
+              debugLog('webview', 'interceptUniversalLink', {
+                url: url.slice(0, 140),
+                navType: request.navigationType,
+              });
+              if (isRunning && !/\/jobs\/(view|search)/i.test(url)) {
+                return false;
+              }
+              loadUrlNatively(url);
+              return false;
+            }
+
             if (isRunning) {
-              if (isTrustedLinkedInUrl(request.url)) return true;
-              if (settings.includeExternalJobs && /^https?:\/\//i.test(request.url)) {
+              if (isTrustedLinkedInUrl(url)) return true;
+              if (settings.includeExternalJobs && /^https?:\/\//i.test(url)) {
                 return true;
               }
               return false;
             }
             // Outside automated batch, allow HTTPS external career forms so 1-tap AI Form Fill works there too
-            return /^https?:\/\//i.test(request.url);
+            return /^https?:\/\//i.test(url);
           }}
           renderLoading={() => (
             <View style={styles.loaderOverlay}>

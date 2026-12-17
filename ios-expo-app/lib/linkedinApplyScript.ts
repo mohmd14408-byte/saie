@@ -502,30 +502,52 @@ const SHARED_FORM_DOM_HELPERS = `
   async function applyComboboxAnswer(el, value) {
     if (!el || !value) return false;
     try {
-      try { el.focus({ preventScroll: false }); } catch (e) {}
-      await sleep(150 + Math.random() * 100);
+      try { el.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) {}
+      await sleep(120 + Math.random() * 80);
+      try { el.focus({ preventScroll: true }); } catch (e) { try { el.focus(); } catch (e2) {} }
+      await sleep(120 + Math.random() * 80);
       try { el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); } catch (e) {}
       el.click();
-      await sleep(250 + Math.random() * 200);
+      await sleep(250 + Math.random() * 180);
 
-      var listId = el.getAttribute('aria-controls') || el.getAttribute('aria-owns');
-      var listEl = listId ? document.getElementById(listId) : null;
-      var optionSel = listEl
-        ? '[role="option"], [role="menuitem"]'
-        : '[role="option"], [role="menuitem"], .select__option, li[data-value], [data-option-index]';
-
-      var options = Array.prototype.slice.call((listEl || document).querySelectorAll(optionSel));
-      if (options.length === 0) {
-        options = deepAll(optionSel, listEl || document).filter(isVisible);
-      }
+      var optionSel = '[role="option"], [role="menuitem"], .select__option, [class*="option" i][id*="option" i], [class*="listbox" i] li, li[data-value], [data-option-index]';
       var normalized = String(value).trim().toLowerCase();
+      var primaryToken = normalized.split(/[,،(]/)[0].trim();
 
-      var target = options.find(function(o) { return (o.textContent || '').trim().toLowerCase() === normalized; });
-      if (!target) target = options.find(function(o) { return (o.textContent || '').trim().toLowerCase().indexOf(normalized) !== -1; });
-      if (!target) target = options.find(function(o) {
-        var ot = (o.textContent || '').trim().toLowerCase();
-        return ot.length > 1 && normalized.indexOf(ot) !== -1;
-      });
+      function findMatchingOption() {
+        var listId = el.getAttribute('aria-controls') || el.getAttribute('aria-owns');
+        var listEl = listId ? document.getElementById(listId) : null;
+        var options = Array.prototype.slice.call((listEl || document).querySelectorAll(optionSel)).filter(isVisible);
+        if (options.length === 0) {
+          options = deepAll(optionSel, listEl || document).filter(isVisible);
+        }
+        var match = options.find(function(o) { return normalize(o.textContent || '').toLowerCase() === normalized; });
+        if (!match) match = options.find(function(o) { return normalize(o.textContent || '').toLowerCase().indexOf(normalized) !== -1; });
+        if (!match && primaryToken.length >= 3) {
+          match = options.find(function(o) { return normalize(o.textContent || '').toLowerCase().indexOf(primaryToken) !== -1; });
+        }
+        if (!match) match = options.find(function(o) {
+          var ot = normalize(o.textContent || '').toLowerCase();
+          return ot.length > 2 && normalized.indexOf(ot) !== -1;
+        });
+        return match || null;
+      }
+
+      var target = findMatchingOption();
+
+      // React-Select & Greenhouse async autocomplete (Country, Location/City) do NOT render options until typed WITHOUT blur!
+      if (!target) {
+        var typeInput = el.tagName === 'INPUT' ? el : (el.querySelector && el.querySelector('input'));
+        if (typeInput && isVisible(typeInput)) {
+          try { typeInput.focus({ preventScroll: true }); } catch (e) {}
+          var queryText = primaryToken.length >= 3 ? String(value).split(/[,،]/)[0].trim() : String(value).trim();
+          setNativeInputValue(typeInput, queryText);
+          try { typeInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true })); } catch (e) {}
+          try { typeInput.dispatchEvent(new KeyboardEvent('keyup', { key: 'a', bubbles: true })); } catch (e) {}
+          await sleep(650 + Math.random() * 200);
+          target = findMatchingOption();
+        }
+      }
 
       if (!target) {
         try { el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); } catch (e) {}
@@ -535,8 +557,10 @@ const SHARED_FORM_DOM_HELPERS = `
       try {
         target.scrollIntoView({ block: 'center' });
         await sleep(80 + Math.random() * 60);
+        // React-Select listens to mousedown on options before click
+        try { target.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true })); } catch (e) {}
         target.click();
-        await sleep(120 + Math.random() * 100);
+        await sleep(160 + Math.random() * 100);
       } catch (e) {
         return false;
       }
@@ -595,10 +619,10 @@ const SHARED_FORM_DOM_HELPERS = `
     var nm = el.getAttribute('name') || el.getAttribute('title');
     if (nm && nm.trim()) return nm.trim().replace(/[_\\[\\]]/g, ' ');
 
-    // 7. Closest form group / fieldset / question container
-    var groupContainer = el.closest ? el.closest('fieldset, [role="group"], .form-group, .field, [class*="question"], [class*="form-row"]') : null;
+    // 7. Closest form group / fieldset / question / React-Select wrapper container
+    var groupContainer = el.closest ? el.closest('fieldset, [role="group"], .form-group, .field, [class*="question" i], [class*="form-row" i], [class*="select-shell" i], [class*="input-wrapper" i]') : null;
     if (groupContainer) {
-      var legend = groupContainer.querySelector('legend, .label, [class*="label"], [class*="question"]');
+      var legend = groupContainer.querySelector('label, legend, .label, [class*="label" i], [class*="question" i]');
       if (legend && legend !== el && legend.textContent && legend.textContent.trim()) {
         return legend.textContent.trim().slice(0, 150);
       }
@@ -919,9 +943,9 @@ const SHARED_FORM_DOM_HELPERS = `
       if (f.kind === 'combobox') {
         var comboOk = await applyComboboxAnswer(el, ans.value);
         if (!comboOk && el.tagName === 'INPUT') {
+          // Last-resort direct text entry for free-text combobox inputs
           await humanFillInput(el, String(ans.value || ''));
-          await sleep(250 + Math.random() * 150);
-          comboOk = await applyComboboxAnswer(el, ans.value) || Boolean(normalize(el.value || ''));
+          comboOk = Boolean(normalize(el.value || ''));
         }
         if (comboOk) {
           el.dataset.saiFilled = '1';
@@ -2183,6 +2207,9 @@ export function buildAutoFillExternalCareerScript(options: {
       if (el.closest('nav, footer') && scope === document) continue;
       var label = cleanLabel(el.getAttribute('aria-label') || '').replace(/[\\u2190-\\u21FF\\u2B00-\\u2BFF↗↘→←]/g, '').trim();
       var text = cleanLabel(el.innerText || el.textContent || el.value || '').replace(/[\\u2190-\\u21FF\\u2B00-\\u2BFF↗↘→←]/g, '').trim();
+      var combinedBtn = (label + ' ' + text).trim();
+      // Never click "Apply with LinkedIn" / "Autofill with LinkedIn" / OAuth / Dropbox / Google Drive / Locate me buttons!
+      if (/with linkedin|using linkedin|from linkedin|autofill with|import.*profile|with indeed|with google|with apple|dropbox|google drive|locate me/i.test(combinedBtn)) continue;
       if (/^(sign in|log in|login|register|create account|تسجيل الدخول|إنشاء حساب|بحث|search|back|cancel|رجوع|إلغاء)$/i.test(text)) continue;
       if ((label.length <= 120 && pattern.test(label)) || (text.length <= 65 && pattern.test(text))) {
         return el;

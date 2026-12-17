@@ -402,10 +402,13 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
 
     const token = `nav_${Date.now()}`;
     debugLog('nav', 'go', targetUrl.slice(0, 160));
-    // Mark the current document so it cannot be mistaken for the destination
+    // Mark the current document so it cannot be mistaken for the destination,
+    // then delegate navigation to driver.navigate() so cross-origin External -> LinkedIn
+    // uses native WKWebView loadRequest (never triggering iOS Universal Links!)
     driver.inject(
-      `window.__SAI_NAV__=${JSON.stringify(token)};window.__SAI_NAV_FROM__=location.href;window.location.assign(${JSON.stringify(targetUrl)});true;`
+      `window.__SAI_NAV__=${JSON.stringify(token)};window.__SAI_NAV_FROM__=location.href;true;`
     );
+    driver.navigate(targetUrl);
 
     const deadline = Date.now() + timeoutMs;
     let lastSize = -1;

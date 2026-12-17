@@ -7,6 +7,7 @@ jest.mock('@react-native-async-storage/async-storage', () => ({
 import {
   normalizeAgentEndpoint,
   resolveKnownProfileField,
+  resolveOfflineCvFallback,
 } from '@/lib/formAgentClient';
 import {
   buildAutoFillExternalCareerScript,
@@ -606,10 +607,45 @@ describe('captcha detection, human-like tap, and field scanning', () => {
     expect(extJs).toContain('function hasSuccessConfirmation()');
     expect(extJs).toContain('function pickBestFormContainer()');
     expect(extJs).toContain('submit for apply');
+    expect(extJs).toContain('with linkedin');
     expect(extJs).toContain("type: 'NATIVE_TAP_REQUEST'");
     expect(extJs).toContain("type: 'CAPTCHA_DETECTED'");
     expect(extJs).toContain('apply manually');
     expect(confirmJs).toContain('thanks for applying');
     expect(confirmJs).toContain('JOB_APPLIED');
+  });
+
+  it('resolves Country and Location (City) comboboxes and provides truthful CV-grounded offline fallback for motivation and fit questions', () => {
+    expect(
+      resolveKnownProfileField(
+        { id: 'c1', kind: 'combobox', label: 'Country *', required: true },
+        DEFAULT_SETTINGS
+      )
+    ).toEqual({ id: 'c1', canAnswer: true, value: 'Saudi Arabia' });
+
+    expect(
+      resolveKnownProfileField(
+        { id: 'c2', kind: 'combobox', label: 'Location (City) *', required: true },
+        DEFAULT_SETTINGS
+      )
+    ).toEqual({ id: 'c2', canAnswer: true, value: 'Riyadh, Saudi Arabia' });
+
+    const mot = resolveOfflineCvFallback(
+      { id: 'q1', kind: 'textarea', label: 'Why motivates you to join Tamara? *', required: true },
+      'People Business Partner',
+      'Tamara'
+    );
+    expect(mot?.canAnswer).toBe(true);
+    expect(mot?.value).toContain('Tamara');
+    expect(mot?.value).toContain('Human Resources');
+
+    const fit = resolveOfflineCvFallback(
+      { id: 'q2', kind: 'textarea', label: 'Why would you be a good fit for this role? *', required: true },
+      'People Business Partner',
+      'Tamara'
+    );
+    expect(fit?.canAnswer).toBe(true);
+    expect(fit?.value).toContain('Majmaah University');
+    expect(fit?.value).toContain('CIPD Level 3');
   });
 });
