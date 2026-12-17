@@ -165,6 +165,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
     ((msg: Extract<ScriptBridgeMessage, { type: 'PAGE_PROBE' }>) => void) | null
   >(null);
   const externalPageRef = useRef<((url: string) => void) | null>(null);
+  const agentWaitRef = useRef<{ started: number; ended?: number } | null>(null);
   const progressRef = useRef<((step: string, data: unknown) => void) | null>(null);
   const activeRunIdRef = useRef<string | null>(null);
   const lastHeartbeatRef = useRef<number>(0);
@@ -418,6 +419,8 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
           );
           return;
         }
+        const wait = { started: Date.now(), ended: undefined as number | undefined };
+        if (requestRun) agentWaitRef.current = wait;
         answerFormQuestionsWithAgent({
           jobTitle: msg.jobTitle,
           company: msg.company,
@@ -426,6 +429,8 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
           settings: settingsRef.current,
         })
           .then((result) => {
+            if (requestRun && agentWaitRef.current !== wait) return;
+            wait.ended = Date.now();
             if (requestVersion !== processVersionRef.current || requestRun !== activeRunIdRef.current ||
                 (abortFlagRef.current && requestRun)) return;
             lastHeartbeatRef.current = Date.now();
@@ -455,6 +460,8 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
             driverRef.current?.inject(payloadJs);
           })
           .catch((err) => {
+            if (requestRun && agentWaitRef.current !== wait) return;
+            wait.ended = Date.now();
             if (requestVersion !== processVersionRef.current || requestRun !== activeRunIdRef.current ||
                 (abortFlagRef.current && requestRun)) return;
             lastHeartbeatRef.current = Date.now();
@@ -589,6 +596,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
           if (timer !== undefined) clearTimeout(timer);
           externalPageRef.current = null;
           progressRef.current = null;
+          agentWaitRef.current = null;
           clearInterval(watchdog);
           pendingMsgResolverRef.current = null;
           activeRunIdRef.current = null;
@@ -597,7 +605,21 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         };
 
         const watchdog = setInterval(() => {
-          const silent = Date.now() - lastHeartbeatRef.current;
+          const now = Date.now();
+          const silent = now - lastHeartbeatRef.current;
+          // Only an outstanding native request can suspend the page watchdog.
+          const wait = agentWaitRef.current;
+          if (wait && !abortFlagRef.current) {
+            if (wait.ended === undefined) {
+              if (now - wait.started >= 105000) {
+                finish({ type: 'JOB_FAILED', errorCode: 'AGENT_TIMEOUT',
+                  reason: 'انتهت مهلة الرد من الوكيل بعد 105 ثوانٍ' });
+              }
+              return;
+            }
+            lastProgress = Math.max(lastProgress, wait.ended);
+            agentWaitRef.current = null;
+          }
           if (abortFlagRef.current) {
             finish({ type: 'JOB_SKIPPED', reason: 'تم إيقاف الدفعة' });
           } else if (Date.now() - lastProgress >= idleMs) {
@@ -722,7 +744,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
 
     setTimeout(() => {
       setIsFillingManualForm(false);
-    }, 60000);
+    }, 110000);
   }, [isFillingManualForm]);
 
   const processJobItem = useCallback(
