@@ -24,6 +24,7 @@ interface ExpoProjectFile {
   path: string;
   content: string;
   sizeBytes: number;
+  updatedAt?: string;
 }
 
 interface IncomingFixItem {
@@ -37,9 +38,12 @@ type SimSession = 'logged_out' | 'authenticated' | 'security_challenge' | 'unkno
 
 export function ExpoIosStudioView() {
   const [files, setFiles] = useState<ExpoProjectFile[]>([]);
-  const [selectedPath, setSelectedPath] = useState<string>('app/(tabs)/linkedin.tsx');
+  const [selectedPath, setSelectedPath] = useState<string>('lib/linkedinApplyScript.ts');
   const [loadingFiles, setLoadingFiles] = useState(true);
+  const [refreshingFiles, setRefreshingFiles] = useState(false);
   const [filesError, setFilesError] = useState<string | null>(null);
+  const [sourceUpdatedAt, setSourceUpdatedAt] = useState<string | null>(null);
+  const [downloadVersion, setDownloadVersion] = useState<number>(() => Date.now());
   const [copied, setCopied] = useState(false);
 
   // Incoming fix (.zip / .patch) uploader state
@@ -72,36 +76,52 @@ export function ExpoIosStudioView() {
     refreshUploadedFixes();
   }, []);
 
-  useEffect(() => {
-    let active = true;
-    fetch('/api/expo-project/files')
-      .then(async (res) => {
-        if (!res.ok) throw new Error('تعذر تحميل ملفات مشروع Expo.');
-        return res.json();
-      })
-      .then((data) => {
-        if (!active) return;
-        const list: ExpoProjectFile[] = Array.isArray(data?.files) ? data.files : [];
-        setFiles(list);
-        if (list.length > 0 && !list.some((f) => f.path === selectedPath)) {
-          setSelectedPath(list[0].path);
-        }
-      })
-      .catch((err) => {
-        if (active) {
-          setFilesError(
-            err instanceof Error ? err.message : 'تعذر قراءة ملفات المشروع.'
-          );
-        }
-      })
-      .finally(() => {
-        if (active) setLoadingFiles(false);
+  const fetchProjectFiles = async (isManualRefresh = false) => {
+    if (isManualRefresh) {
+      setRefreshingFiles(true);
+    } else {
+      setLoadingFiles(true);
+    }
+    setFilesError(null);
+    const stamp = Date.now();
+    try {
+      const res = await fetch(`/api/expo-project/files?t=${stamp}`, {
+        cache: 'no-store',
       });
+      if (!res.ok) throw new Error('تعذر تحميل ملفات مشروع Expo.');
+      const data = await res.json();
+      const list: ExpoProjectFile[] = Array.isArray(data?.files) ? data.files : [];
+      setFiles(list);
+      setSourceUpdatedAt(typeof data?.updatedAt === 'string' ? data.updatedAt : null);
+      setDownloadVersion(stamp);
+      setSelectedPath((prev) =>
+        list.length > 0 && !list.some((f) => f.path === prev) ? list[0].path : prev
+      );
+    } catch (err) {
+      setFilesError(
+        err instanceof Error ? err.message : 'تعذر قراءة ملفات المشروع.'
+      );
+    } finally {
+      setLoadingFiles(false);
+      setRefreshingFiles(false);
+    }
+  };
 
-    return () => {
-      active = false;
-    };
+  useEffect(() => {
+    void fetchProjectFiles(false);
   }, []);
+
+  const formattedUpdatedAt = useMemo(() => {
+    if (!sourceUpdatedAt) return null;
+    try {
+      return new Intl.DateTimeFormat('ar-SA', {
+        dateStyle: 'short',
+        timeStyle: 'short',
+      }).format(new Date(sourceUpdatedAt));
+    } catch {
+      return sourceUpdatedAt;
+    }
+  }, [sourceUpdatedAt]);
 
   const selectedFile = useMemo(
     () => files.find((f) => f.path === selectedPath) ?? files[0] ?? null,
@@ -112,7 +132,8 @@ export function ExpoIosStudioView() {
     const groups: Array<{ label: string; items: ExpoProjectFile[] }> = [
       { label: 'app/ — الشاشات والتنقل', items: [] },
       { label: 'components/ — المكونات', items: [] },
-      { label: 'lib/ — الخدمات والترجمة وSentry', items: [] },
+      { label: 'lib/ — المحرك والخدمات', items: [] },
+      { label: 'modules/ — وحدة اللمس الأصلية (iOS)', items: [] },
       { label: 'db/ — SQLite و Drizzle', items: [] },
       { label: '.github/ — بناء sai.ipa', items: [] },
       { label: 'إعدادات المشروع والاختبارات', items: [] },
@@ -122,9 +143,10 @@ export function ExpoIosStudioView() {
       if (f.path.startsWith('app/')) groups[0].items.push(f);
       else if (f.path.startsWith('components/')) groups[1].items.push(f);
       else if (f.path.startsWith('lib/')) groups[2].items.push(f);
-      else if (f.path.startsWith('db/')) groups[3].items.push(f);
-      else if (f.path.startsWith('.github/')) groups[4].items.push(f);
-      else groups[5].items.push(f);
+      else if (f.path.startsWith('modules/')) groups[3].items.push(f);
+      else if (f.path.startsWith('db/')) groups[4].items.push(f);
+      else if (f.path.startsWith('.github/')) groups[5].items.push(f);
+      else groups[6].items.push(f);
     }
 
     return groups.filter((g) => g.items.length > 0);
@@ -229,15 +251,34 @@ export function ExpoIosStudioView() {
             </p>
           </div>
 
-          <a
-            href="/api/expo-project/download"
-            download="sai-ios-expo.zip"
-            className="min-h-[48px] inline-flex items-center justify-center gap-2 px-5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold transition-colors whitespace-nowrap shrink-0 self-start lg:self-center"
-          >
-            <Download className="w-4 h-4" />
-            <span>تحميل مشروع سعي الكامل ZIP</span>
-          </a>
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0 self-start lg:self-center">
+            <button
+              type="button"
+              onClick={() => void fetchProjectFiles(true)}
+              disabled={refreshingFiles}
+              className="min-h-[48px] inline-flex items-center justify-center gap-2 px-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 text-sm font-semibold transition-colors whitespace-nowrap disabled:opacity-60"
+            >
+              <RefreshCw className={`w-4 h-4 ${refreshingFiles ? 'animate-spin' : ''}`} />
+              <span>{refreshingFiles ? 'جاري التحديث...' : 'تحديث السورس كود'}</span>
+            </button>
+
+            <a
+              href={`/api/expo-project/download?v=${downloadVersion}`}
+              download="sai-ios-expo.zip"
+              onClick={() => setDownloadVersion(Date.now())}
+              className="min-h-[48px] inline-flex items-center justify-center gap-2 px-5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold transition-colors whitespace-nowrap"
+            >
+              <Download className="w-4 h-4" />
+              <span>تحميل مشروع سعي الكامل ZIP</span>
+            </a>
+          </div>
         </div>
+
+        {formattedUpdatedAt && (
+          <div className="mt-3 text-xs text-slate-500 dark:text-slate-400">
+            آخر تحديث للسورس كود: <span className="font-semibold text-slate-700 dark:text-slate-200">{formattedUpdatedAt}</span> · إجمالي الملفات: <span className="font-semibold tabular-nums text-slate-700 dark:text-slate-200">{files.length}</span>
+          </div>
+        )}
 
         {/* Step Roadmap Strip (All 3 milestones completed) */}
         <div className="mt-5 pt-4 border-t border-slate-100 dark:border-slate-800 grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
@@ -664,25 +705,37 @@ export function ExpoIosStudioView() {
               </h2>
             </div>
 
-            {selectedFile && (
+            <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
-                onClick={handleCopyCode}
-                className="min-h-[38px] inline-flex items-center gap-1.5 px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+                onClick={() => void fetchProjectFiles(true)}
+                disabled={refreshingFiles}
+                className="min-h-[38px] inline-flex items-center gap-1.5 px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap disabled:opacity-60"
               >
-                {copied ? (
-                  <>
-                    <Check className="w-3.5 h-3.5 text-emerald-600" />
-                    <span>تم النسخ</span>
-                  </>
-                ) : (
-                  <>
-                    <Copy className="w-3.5 h-3.5" />
-                    <span>نسخ الملف</span>
-                  </>
-                )}
+                <RefreshCw className={`w-3.5 h-3.5 ${refreshingFiles ? 'animate-spin' : ''}`} />
+                <span>تحديث</span>
               </button>
-            )}
+
+              {selectedFile && (
+                <button
+                  type="button"
+                  onClick={handleCopyCode}
+                  className="min-h-[38px] inline-flex items-center gap-1.5 px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
+                >
+                  {copied ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-600" />
+                      <span>تم النسخ</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>نسخ الملف</span>
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
           </div>
 
           {loadingFiles ? (

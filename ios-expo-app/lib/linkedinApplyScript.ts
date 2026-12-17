@@ -1468,11 +1468,27 @@ const SHARED_FORM_DOM_HELPERS = `
           }
           if (!assocLabel && chosen.closest) assocLabel = chosen.closest('label');
           var optContainer = chosen.closest && chosen.closest('[data-test-text-selectable-option], .fb-text-selectable__option');
-          var tapTarget = (assocLabel && isVisible(assocLabel))
-            ? assocLabel
-            : ((optContainer && isVisible(optContainer)) ? optContainer : (isVisible(chosen) ? chosen : (chosen.parentElement || chosen)));
-          await humanTap(tapTarget);
+          // Tap the radio circle element itself FIRST when visible so frameworks that bind directly to <input type="radio"> register it immediately
+          var primaryTapTarget = isVisible(chosen)
+            ? chosen
+            : ((assocLabel && isVisible(assocLabel))
+              ? assocLabel
+              : ((optContainer && isVisible(optContainer)) ? optContainer : (chosen.parentElement || chosen)));
+          await humanTap(primaryTapTarget);
           await sleep(140);
+          if (!chosen.checked && assocLabel && primaryTapTarget !== assocLabel) {
+            if (isVisible(assocLabel)) {
+              await humanTap(assocLabel);
+              await sleep(120);
+            } else {
+              try { assocLabel.click(); } catch (e) {}
+              await sleep(100);
+            }
+          }
+          if (!chosen.checked && optContainer && isVisible(optContainer) && primaryTapTarget !== optContainer) {
+            await humanTap(optContainer);
+            await sleep(100);
+          }
           if (!chosen.checked) {
             // React/Ember controlled radio fallback using native prototype setter + click/input/change
             try {
@@ -2111,7 +2127,7 @@ export function buildProcessCurrentJobScript(options: {
       return;
     }
 
-    await warmupHumanBehavior();
+    await sleep(400);
 
     var easyApplyBtn = null;
     var externalApplyBtn = null;
@@ -2458,9 +2474,8 @@ export function buildProcessCurrentJobScript(options: {
           return;
         }
 
-        // Only block Submit if a genuinely required field on this Submit page is STILL unanswered
+        // Only pause before Submit if a genuinely required field on this Submit page is STILL unanswered (never close/discard the filled form!)
         if (stepUnanswerable && scanUnansweredFields(container, false).length > 0) {
-          await dismissModalSafely();
           post({
             type: 'JOB_MANUAL_REQUIRED',
             reason: 'تحتاج تدخل يدوي قبل الإرسال: ' + stepUnanswerable,
@@ -2470,6 +2485,7 @@ export function buildProcessCurrentJobScript(options: {
         }
 
         var confirmed = false;
+        var submitClicked = false;
         if (MANUAL_TAP) {
           post({ type: 'SCRIPT_PROGRESS', message: 'راجع الإجابات ثم اضغط «إرسال الطلب» المحدد بالأخضر بإصبعك...' });
           showTapPrompt(submitBtn, 'الوكيل أنهى التعبئة — اضغط «إرسال الطلب» بإصبعك الآن');
@@ -2484,6 +2500,7 @@ export function buildProcessCurrentJobScript(options: {
             }
             var bodyAfterTap = cleanLabel(deepText(document.body));
             if (easyConfirmPattern.test(bodyAfterTap) || findAppliedMarker()) {
+              submitClicked = true;
               confirmed = true;
               break;
             }
@@ -2498,6 +2515,7 @@ export function buildProcessCurrentJobScript(options: {
             await humanPause(550, 950);
             dbg('submit.click', { attempt: submitTry });
             await humanTap(activeSubmit);
+            submitClicked = true;
             await sleep(800 + Math.random() * 400);
             if (detectCaptcha()) {
               window.ReactNativeWebView.postMessage(JSON.stringify({
@@ -2508,8 +2526,9 @@ export function buildProcessCurrentJobScript(options: {
               return;
             }
 
-            for (var confirmWait = 0; confirmWait < 18; confirmWait++) {
+            for (var confirmWait = 0; confirmWait < 30; confirmWait++) {
               await sleep(500);
+              if (confirmWait % 6 === 0) post({ type: 'SCRIPT_HEARTBEAT' });
               var afterSec = detectSecurityIssue();
               if (afterSec) {
                 post({ type: 'SECURITY_STOP', reason: afterSec });
@@ -2554,12 +2573,17 @@ export function buildProcessCurrentJobScript(options: {
           }
         }
 
-        dbg('submit.confirm', { confirmed: confirmed });
-        await dismissModalSafely();
-        if (!confirmed) {
-          post({ type: 'JOB_MANUAL_REQUIRED', reason: 'لم يظهر تأكيد الإرسال — تحقق من الوظيفة يدوياً', resolvedJobId: resolvedJobId });
+        dbg('submit.confirm', { clicked: submitClicked, confirmed: confirmed });
+        if (!submitClicked || !confirmed) {
+          // NEVER dismiss/discard the modal if Submit wasn't clicked & confirmed — leave it open so the application isn't lost!
+          post({
+            type: 'JOB_MANUAL_REQUIRED',
+            reason: 'لم يظهر تأكيد الإرسال بعد الضغط على زر التقديم — النموذج مفتوح لتأكيده يدوياً',
+            resolvedJobId: resolvedJobId
+          });
           return;
         }
+        await dismissModalSafely();
         post({
           type: 'JOB_APPLIED',
           reason: aiAnswersUsedCount > 0
