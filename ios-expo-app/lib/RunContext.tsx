@@ -20,7 +20,7 @@ import {
 } from '@/db/client';
 import type { ApplicationRow } from '@/db/schema';
 import { debugLog } from '@/lib/debugLog';
-import { answerFormQuestionsWithAgent } from '@/lib/formAgentClient';
+import { answerFormQuestionsWithAgent, normalizeLinkedInProfileUrl } from '@/lib/formAgentClient';
 import {
   buildAutoFillExternalCareerScript,
   buildConfirmSubmittedScript,
@@ -114,7 +114,7 @@ interface RunContextValue {
   handleWebViewMessage: (rawData: string) => void;
   handleWebViewLoadEnd: (url: string, navigationOnly?: boolean) => void;
   handleContentProcessTerminated: () => void;
-  startBatch: (isResume?: boolean) => Promise<void>;
+  startBatch: () => Promise<void>;
   retrySingleJob: (row: ApplicationRow) => Promise<void>;
   openJobManually: (jobUrl: string) => Promise<void>;
   fillCurrentPageWithAi: () => Promise<void>;
@@ -147,10 +147,16 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
   const [countdownSeconds, setCountdownSeconds] = useState(0);
   const [isFillingManualForm, setIsFillingManualForm] = useState(false);
 
+  const manualRequest = useRef(0);
+  const fillingRef = useRef(false);
+  const endManualFill = useCallback(() => {
+    manualRequest.current += 1;
+    fillingRef.current = false;
+    setIsFillingManualForm(false);
+  }, []);
   const processVersionRef = useRef(0);
   const recoveryRef = useRef<Promise<void> | null>(null);
   const driverRef = useRef<WebViewDriver | null>(null);
-  const processedInBatchRef = useRef<number>(0);
   const settingsRef = useRef<AppSettings>(DEFAULT_SETTINGS);
   const abortFlagRef = useRef<boolean>(false);
   const runningRef = useRef<boolean>(false);
@@ -160,7 +166,8 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
   >(null);
   const autoLaunchTriggeredRef = useRef<boolean>(false);
   const shortcutsLaunchPendingRef = useRef<boolean>(false);
-  const settingsLoadedRef = useRef<boolean>(false);
+  const [settingsReady, setSettingsReady] = useState(false);
+  const [shortcutEvent, setShortcutEvent] = useState(0);
   const probeResolverRef = useRef<
     ((msg: Extract<ScriptBridgeMessage, { type: 'PAGE_PROBE' }>) => void) | null
   >(null);
@@ -196,7 +203,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
       settingsRef.current = loaded;
       setSettings(loaded);
       setBatchTarget(loaded.dailyLimit);
-      settingsLoadedRef.current = true;
+      setSettingsReady(true);
     });
     refreshData();
     ensureNotificationPermissions();
@@ -206,7 +213,8 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     const checkUrl = (url: string | null) => {
       if (!url) return;
-      if (url.toLowerCase().startsWith('sai://')) {
+      if (/^sai:\/\/start\/?(?:[?#].*)?$/i.test(url) && !runningRef.current) {
+        setShortcutEvent(x => x + 1);
         shortcutsLaunchPendingRef.current = true;
       }
     };
@@ -271,10 +279,11 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
 
   const stopBatch = useCallback((reason?: string) => {
     abortFlagRef.current = true;
-    runningRef.current = false;
+    // Keep the lock until the active task has unwound.
     // Stop the script inside the page too, otherwise it can still press Submit
     driverRef.current?.inject('window.__SAI_ABORT__ = true; true;');
     debugLog('run', 'stop', reason);
+    pendingLoadResolverRef.current?.('');
     pendingLoadResolverRef.current = null;
     pendingMsgResolverRef.current?.({ type: 'JOB_SKIPPED', reason: 'تم إيقاف الدفعة' });
     setCountdownSeconds(0);
@@ -295,7 +304,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
       running: runningRef.current,
     });
     processVersionRef.current += 1;
-    setIsFillingManualForm(false);
+    endManualFill();
     setStatusMessage('أُعيد تشغيل المتصفح بعد أن أنهى iOS عمليته.');
     // The screen mounts a fresh WebView. Never resend an application with an unknown outcome.
     if (runningRef.current && !pendingLoadResolverRef.current) {
@@ -408,13 +417,15 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         debugLog('bridge', 'FORM_QUESTIONS_REQUEST', { id: msg.requestId, fields: msg.fields.length });
         const requestRun = activeRunIdRef.current;
         const requestVersion = processVersionRef.current;
+        const manualVersion = manualRequest.current;
+        if (!requestRun && !fillingRef.current) return;
         const profile = settingsRef.current;
         const localAnswers = msg.fields.flatMap<{ id: string; value: string; canAnswer: boolean; skipReason?: string }>((field) => {
           if (field.label === 'LinkedIn profile URL') {
-            const value = (profile.linkedinUrl || '').trim();
+            const value = normalizeLinkedInProfileUrl(profile.linkedinUrl);
             return value
               ? [{ id: field.id, value, canAnswer: true }]
-              : [{ id: field.id, value: '', canAnswer: false, skipReason: 'رابط LinkedIn غير موجود في الإعدادات' }];
+              : [{ id: field.id, value: '', canAnswer: false, skipReason: 'أضف رابط LinkedIn صالحًا في الإعدادات بصيغة linkedin.com/in/اسمك' }];
           }
           if (field.label === 'Country of residence') {
             return [{ id: field.id, value: profileCountry(profile), canAnswer: true }];
@@ -444,6 +455,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
           settings: settingsRef.current,
         })
           .then((result) => {
+            if (!requestRun && manualRequest.current !== manualVersion) return;
             if (requestRun && agentWaitRef.current !== wait) return;
             wait.ended = Date.now();
             if (requestVersion !== processVersionRef.current || requestRun !== activeRunIdRef.current ||
@@ -475,6 +487,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
             driverRef.current?.inject(payloadJs);
           })
           .catch((err) => {
+            if (!requestRun && manualRequest.current !== manualVersion) return;
             if (requestRun && agentWaitRef.current !== wait) return;
             wait.ended = Date.now();
             if (requestVersion !== processVersionRef.current || requestRun !== activeRunIdRef.current ||
@@ -496,7 +509,8 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
       }
 
       if (msg.type === 'PAGE_FORM_FILLED') {
-        setIsFillingManualForm(false);
+        if (!fillingRef.current) return;
+        endManualFill();
         setStatusMessage(msg.summary);
         return;
       }
@@ -762,24 +776,32 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
    * 1-tap AI Form Filler for ANY currently open manual LinkedIn step or external company form.
    */
   const fillCurrentPageWithAi = useCallback(async () => {
-    if (runningRef.current || isFillingManualForm) return;
+    if (runningRef.current || fillingRef.current) return;
     const driver = driverRef.current;
     if (!driver) {
       setStatusMessage('افتح صفحة النموذج أولاً داخل تبويب لنكد إن.');
       return;
     }
-    const latest = await loadSettings();
-    settingsRef.current = latest;
-    setSettings(latest);
-
+    const version = ++manualRequest.current;
+    fillingRef.current = true;
     setIsFillingManualForm(true);
-    setStatusMessage('الوكيل الذكي يفحص حقول الصفحة الحالية...');
-    driver.inject(buildFillCurrentPageFormScript());
-
-    setTimeout(() => {
-      setIsFillingManualForm(false);
-    }, 110000);
-  }, [isFillingManualForm]);
+    try {
+      const latest = await loadSettings();
+      if (version !== manualRequest.current) return;
+      settingsRef.current = latest;
+      setStatusMessage('الوكيل الذكي يفحص حقول الصفحة الحالية...');
+      driver.inject(buildFillCurrentPageFormScript());
+      setTimeout(() => {
+        if (version !== manualRequest.current) return;
+        endManualFill();
+        setStatusMessage('انتهت مهلة تعبئة الصفحة الحالية.');
+      }, 110000);
+    } catch {
+      if (version !== manualRequest.current) return;
+      endManualFill();
+      setStatusMessage('تعذر تشغيل التعبئة على هذه الصفحة.');
+    }
+  }, [endManualFill]);
 
   const processJobItem = useCallback(
     async (
@@ -830,7 +852,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
       });
 
       const outcome = await runInjectedScript(script, 150000, runId);
-      if (abortFlagRef.current) {
+      if (abortFlagRef.current && outcome.type !== 'JOB_APPLIED') {
         return { type: 'JOB_SKIPPED', reason: 'تم إيقاف الدفعة' };
       }
 
@@ -901,8 +923,8 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
     [runInjectedScript, waitForNavigation]
   );
 
-  const startBatch = useCallback(async (isResume?: boolean) => {
-    if (runningRef.current) return;
+  const startBatch = useCallback(async () => {
+    if (runningRef.current || fillingRef.current) return;
 
     if (sessionState !== 'authenticated') {
       setStatusMessage('يرجى تسجيل الدخول إلى حسابك في لنكد إن أولاً.');
@@ -910,27 +932,31 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
       return;
     }
 
-    const activeSettings = await loadSettings();
-    settingsRef.current = activeSettings;
-    setSettings(activeSettings);
-
-    const resuming = isResume === true;
-    if (!resuming) {
-      setProcessedInBatch(0);
-      processedInBatchRef.current = 0;
-      setBatchTarget(activeSettings.dailyLimit);
-    }
-
     runningRef.current = true;
     abortFlagRef.current = false;
+    setPhase('searching');
     setCurrentJobTitle(null);
-
-    let batchAppliedOrDry = resuming ? processedInBatchRef.current : 0;
-    let batchSkipped = 0;
-    let batchFailed = 0;
-    let needsHumanDelayBeforeNext = false;
-
+    setCountdownSeconds(0);
+    setProcessedInBatch(0);
     try {
+      const activeSettings = await loadSettings();
+      const stats = await getTodaySummaryStats();
+      if (abortFlagRef.current) return;
+      settingsRef.current = activeSettings;
+      setSettings(activeSettings);
+      setTodayStats(stats);
+      const remaining = activeSettings.dryRunMode ? activeSettings.dailyLimit :
+        Math.max(0, activeSettings.dailyLimit - stats.applied);
+      setBatchTarget(remaining);
+      if (!remaining) {
+        setStatusMessage('اكتمل حد التقديم الفعلي لهذا اليوم.');
+        setPhase('completed');
+        return;
+      }
+      let batchAppliedOrDry = 0;
+      let batchSkipped = 0;
+      let batchFailed = 0;
+      let needsHumanDelayBeforeNext = false;
       await activateKeepAwakeAsync(KEEP_AWAKE_TAG);
       router.push('/(tabs)/linkedin');
 
@@ -952,7 +978,11 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         if (recoveryRef.current) await recoveryRef.current;
         if (abortFlagRef.current) return;
         const version = processVersionRef.current;
-        await waitForNavigation(searchUrl);
+        const searchReady = await waitForNavigation(searchUrl);
+        if (!searchReady && !abortFlagRef.current && version === processVersionRef.current) {
+          extractResult = { type: 'JOB_FAILED', reason: 'انتهت مهلة تحميل نتائج البحث' };
+          continue;
+        }
         if (abortFlagRef.current) return;
         if (version !== processVersionRef.current) continue;
         extractResult = await runInjectedScript(
@@ -999,7 +1029,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
       for (let idx = 0; idx < extractResult.jobs.length; idx++) {
         const job = extractResult.jobs[idx];
         if (abortFlagRef.current) break;
-        if (batchAppliedOrDry >= activeSettings.dailyLimit) break;
+        if (batchAppliedOrDry >= remaining) break;
 
         if (job.alreadyApplied) {
           continue;
@@ -1050,7 +1080,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         if (needsHumanDelayBeforeNext) {
           const delaySec = pickRandomDelaySeconds(45, 120);
           setStatusMessage(
-            `انتظار عشوائي قبل الوظيفة التالية (${batchAppliedOrDry}/${activeSettings.dailyLimit})`
+            `انتظار عشوائي قبل الوظيفة التالية (${batchAppliedOrDry}/${remaining})`
           );
           await waitRandomDelay(delaySec);
           if (abortFlagRef.current) break;
@@ -1060,7 +1090,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
           const outcome = await processJobItem(job, activeSettings).catch(
             (err): ScriptBridgeMessage => ({ type: 'JOB_FAILED', reason: String(err) })
           );
-          if (abortFlagRef.current) break;
+          if (abortFlagRef.current && outcome.type !== 'JOB_APPLIED') break;
 
           const finalJobId =
             ('resolvedJobId' in outcome && outcome.resolvedJobId) ||
@@ -1085,7 +1115,6 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
           if (outcome.type === 'JOB_APPLIED') {
             batchAppliedOrDry += 1;
             needsHumanDelayBeforeNext = true;
-            processedInBatchRef.current = batchAppliedOrDry;
             setProcessedInBatch(batchAppliedOrDry);
             await upsertApplicationRecord({
               jobExternalId: finalJobId,
@@ -1098,7 +1127,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
               isDryRun: false,
             });
             if (
-              batchAppliedOrDry < activeSettings.dailyLimit &&
+              batchAppliedOrDry < remaining &&
               shouldTakeLongBreak(batchAppliedOrDry)
             ) {
               const breakMs = getLongBreakMs();
@@ -1113,7 +1142,6 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
           if (outcome.type === 'JOB_DRY_RUN_OK') {
             batchAppliedOrDry += 1;
             needsHumanDelayBeforeNext = true;
-            processedInBatchRef.current = batchAppliedOrDry;
             setProcessedInBatch(batchAppliedOrDry);
             await upsertApplicationRecord({
               jobExternalId: finalJobId,
@@ -1126,7 +1154,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
               isDryRun: true,
             });
             if (
-              batchAppliedOrDry < activeSettings.dailyLimit &&
+              batchAppliedOrDry < remaining &&
               shouldTakeLongBreak(batchAppliedOrDry)
             ) {
               const breakMs = getLongBreakMs();
@@ -1196,6 +1224,12 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         setStatusMessage(summaryText);
         await sendLocalNotification('ملخص دفعة سعي', summaryText);
       }
+    } catch (err) {
+      debugLog('batch', 'failed', String(err));
+      if (!abortFlagRef.current) {
+        setPhase('completed');
+        setStatusMessage('تعذر إكمال الدفعة. راجع السجل قبل إعادة التقديم.');
+      }
     } finally {
       runningRef.current = false;
       setCurrentJobTitle(null);
@@ -1215,46 +1249,63 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
   ]);
 
   useEffect(() => {
-    if (!settingsLoadedRef.current) return;
+    if (!settingsReady || isFillingManualForm) return;
     if (sessionState !== 'authenticated') return;
-    if (runningRef.current || autoLaunchTriggeredRef.current) return;
+    if (runningRef.current || (autoLaunchTriggeredRef.current && !shortcutsLaunchPendingRef.current)) return;
 
     if (shortcutsLaunchPendingRef.current || settings.autoStartOnLaunch) {
       autoLaunchTriggeredRef.current = true;
       shortcutsLaunchPendingRef.current = false;
       startBatch();
     }
-  }, [sessionState, settings.autoStartOnLaunch, startBatch]);
+  }, [sessionState, settings.autoStartOnLaunch, startBatch, settingsReady, shortcutEvent, isFillingManualForm]);
 
   const retrySingleJob = useCallback(
     async (row: ApplicationRow) => {
-      if (runningRef.current) return;
+      if (runningRef.current || fillingRef.current) return;
       if (sessionState !== 'authenticated') {
         setStatusMessage('سجّل الدخول إلى لنكد إن أولاً لإعادة المحاولة.');
         router.push('/(tabs)/linkedin');
         return;
       }
 
-      const activeSettings = await loadSettings();
-      settingsRef.current = activeSettings;
       runningRef.current = true;
       abortFlagRef.current = false;
-
+      setPhase('processing');
+      setCountdownSeconds(0);
+      setProcessedInBatch(0);
+      setBatchTarget(1);
       try {
+        const activeSettings = await loadSettings();
+        settingsRef.current = activeSettings;
+        if (!activeSettings.dryRunMode) {
+          const stats = await getTodaySummaryStats();
+          if (stats.applied >= activeSettings.dailyLimit || await hasRecordedJobForMode(row.jobExternalId, false)) {
+            setPhase('completed');
+            setStatusMessage(stats.applied >= activeSettings.dailyLimit ? 'اكتمل حد اليوم' : 'سبق التقديم على الوظيفة.');
+            return;
+          }
+        }
+        if (abortFlagRef.current) return;
         await activateKeepAwakeAsync(KEEP_AWAKE_TAG);
         router.push('/(tabs)/linkedin');
         setStatusMessage(`جاري إعادة المحاولة: ${row.title}`);
 
+        // A stored ATS URL may be a later step or an expired one-time link.
+        const retryUrl = /^\d+$/.test(row.jobExternalId) && !isTrustedLinkedInUrl(row.jobUrl)
+          ? 'https://www.linkedin.com/jobs/view/' + row.jobExternalId + '/'
+          : row.jobUrl;
         const outcome = await processJobItem(
           {
             jobExternalId: row.jobExternalId,
             title: row.title,
             company: row.company,
             city: row.city,
-            jobUrl: row.jobUrl,
+            jobUrl: retryUrl,
           },
           activeSettings
         );
+        if (abortFlagRef.current && outcome.type !== 'JOB_APPLIED') return;
 
         if (outcome.type === 'SECURITY_STOP') {
           setPhase('stopped_security');
@@ -1281,6 +1332,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         if (outcome.type in statusMap) {
           const mappedStatus =
             statusMap[outcome.type as keyof typeof statusMap];
+          setProcessedInBatch(mappedStatus === 'applied' || mappedStatus === 'dry_run' ? 1 : 0);
           const updatedUrl =
             ('externalUrl' in outcome && outcome.externalUrl) || row.jobUrl;
           await upsertApplicationRecord({
@@ -1299,7 +1351,14 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         }
 
         setPhase('completed');
+      } catch (err) {
+        debugLog('retry', 'failed', String(err));
+        if (!abortFlagRef.current) {
+          setPhase('completed');
+          setStatusMessage('تعذرت إعادة المحاولة، راجع السجل.');
+        }
       } finally {
+        setCountdownSeconds(0);
         runningRef.current = false;
         setCurrentJobTitle(null);
         deactivateKeepAwake(KEEP_AWAKE_TAG);

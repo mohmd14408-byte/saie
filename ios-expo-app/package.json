@@ -24,6 +24,7 @@
     "expo-localization": "~16.1.0",
     "expo-notifications": "~0.31.0",
     "expo-router": "~5.1.11",
+    "expo-secure-store": "~14.2.4",
     "expo-sharing": "~13.1.0",
     "expo-splash-screen": "~0.30.0",
     "expo-sqlite": "~15.2.0",

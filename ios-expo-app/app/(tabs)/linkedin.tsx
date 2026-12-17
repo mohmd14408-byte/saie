@@ -291,14 +291,14 @@ export default function LinkedInScreen() {
         {isExternalCareerSite ? (
           <View style={styles.externalSiteBar}>
             <Text style={styles.externalSiteText}>
-              موقع تقديم خارجي — يمكنك تعبئته بالوكيل الذكي أو الرجوع فوراً إلى لنكد إن
+              {isRunning ? 'التقديم جارٍ على موقع الشركة' : 'موقع تقديم خارجي — يمكنك تعبئته بالوكيل الذكي'}
             </Text>
-            <Pressable
+            {!isRunning && !isFillingManualForm && <Pressable
               onPress={() => navigateOrReloadUrl(LINKEDIN_URLS.jobs)}
               style={styles.returnLinkedInButton}
             >
               <Text style={styles.returnLinkedInButtonText}>العودة إلى لنكد إن ↩</Text>
-            </Pressable>
+            </Pressable>}
           </View>
         ) : (
           <SessionStatusBar state={sessionState} />
@@ -330,7 +330,7 @@ export default function LinkedInScreen() {
         ) : null}
 
         <View style={styles.actionsRow}>
-          {sessionState === 'authenticated' && !isRunning && (
+          {sessionState === 'authenticated' && !isRunning && !isFillingManualForm && (
             <Pressable
               onPress={() => startBatch()}
               style={[styles.actionButton, styles.startButton]}
@@ -357,6 +357,7 @@ export default function LinkedInScreen() {
             <Text style={styles.actionButtonText}>السجل</Text>
           </Pressable>
 
+          {!isRunning && !isFillingManualForm && <>
           <Pressable
             onPress={() => navigateOrReloadUrl(LINKEDIN_URLS.jobs)}
             style={[
@@ -400,6 +401,7 @@ export default function LinkedInScreen() {
               </Text>
             </Pressable>
           )}
+          </>}
         </View>
       </View>
 

@@ -12,13 +12,14 @@ import {
 import { zodResolver } from '@hookform/resolvers/zod';
 import { Controller, useForm } from 'react-hook-form';
 import { useTranslation } from 'react-i18next';
-import { testAiAgentConnection } from '@/lib/formAgentClient';
+import { normalizeLinkedInProfileUrl, testAiAgentConnection } from '@/lib/formAgentClient';
 import { useRunContext } from '@/lib/RunContext';
 import { settingsSchema, type AppSettings } from '@/lib/settingsStore';
 
 export default function SettingsScreen() {
   const { t } = useTranslation();
-  const { settings, updateSettings } = useRunContext();
+  const { settings, updateSettings, phase } = useRunContext();
+  const busy = phase === 'processing' || phase === 'searching' || phase === 'waiting_delay';
   const [savedNotice, setSavedNotice] = useState(false);
   const testVersion = useRef(0);
   const [testingAgent, setTestingAgent] = useState<'Groq' | 'Gemini' | null>(null);
@@ -53,7 +54,29 @@ export default function SettingsScreen() {
 
   const onSubmit = async (data: AppSettings) => {
     try {
-      await updateSettings(data);
+      const numberText = (v: string) => v.trim().replace(/[٠-٩۰-۹]/g, d => String(d.charCodeAt(0) & 15)).replace(/٫/g, '.');
+      const age = numberText(data.ageYears);
+      const total = numberText(data.yearsOfExperience);
+      const recruitment = numberText(data.recruitmentYears);
+      const salary = numberText(data.currentMonthlySalarySar).replace(/٬/g, ',');
+      if (age && (!/^\d+$/.test(age) || Number(age) < 1 || Number(age) > 120)) {
+        Alert.alert('راجع العمر', 'أدخل العمر بالسنوات كعدد صحيح أو اتركه فارغًا.');
+        return;
+      }
+      if (recruitment && (!/^\d+(?:\.\d+)?$/.test(recruitment) || (total && Number(recruitment) > Number(total)))) {
+        Alert.alert('راجع خبرة التوظيف', 'أدخل عدد سنوات لا يتجاوز إجمالي خبرتك.');
+        return;
+      }
+      if (salary && !/^(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$/.test(salary)) {
+        Alert.alert('راجع الراتب الحالي', 'أدخل قيمة رقمية بالريال أو اترك الحقل فارغًا.');
+        return;
+      }
+      const profile = normalizeLinkedInProfileUrl(data.linkedinUrl);
+      if (data.linkedinUrl.trim() && !profile) {
+        Alert.alert('راجع رابط LinkedIn', 'انسخ رابط ملفك الشخصي الذي يحتوي على linkedin.com/in/ ثم احفظ الإعدادات.');
+        return;
+      }
+      await updateSettings({ ...data, linkedinUrl: profile });
     } catch {
       Alert.alert('تعذر حفظ الإعدادات', 'تحقق من توفر التخزين الآمن وحاول مرة أخرى.');
       return;
@@ -194,7 +217,7 @@ export default function SettingsScreen() {
                 style={styles.input}
                 value={value > 0 ? String(value) : ''}
                 onChangeText={(txt) => {
-                  const digits = txt.replace(/[^\d]/g, '');
+                  const digits = txt.replace(/[٠-٩۰-۹]/g, d => String(d.charCodeAt(0) & 15)).replace(/[^\d]/g, '');
                   onChange(digits ? parseInt(digits, 10) : 0);
                 }}
                 keyboardType="number-pad"
@@ -363,8 +386,56 @@ export default function SettingsScreen() {
           />
         </View>
 
+        <Text style={styles.switchDescription}>اترك الإجابة فارغة إذا لم تكن متأكدًا. إذا طلبها النموذج إلزاميًا، سيتخطى التطبيق الوظيفة مع تسجيل السبب.</Text>
         <View style={styles.field}>
-          <Text style={styles.label}>فترة الإشعار / الجاهزية للمباشرة</Text>
+          <Text style={styles.label}>الراتب الشهري الحالي بالريال (يختلف عن المتوقع)</Text>
+          <Controller control={control} name="currentMonthlySalarySar"
+            render={({ field: { onChange, value } }) => (
+                <TextInput style={styles.input} value={value} onChangeText={onChange}
+                  keyboardType="decimal-pad" placeholder="غير محدد" textAlign="right" />
+            )}
+          />
+        </View>
+
+        <View style={styles.field}>
+          <Text style={styles.label}>العمر بالسنوات</Text>
+          <Controller control={control} name="ageYears"
+            render={({ field: { onChange, value } }) => (
+                <TextInput style={styles.input} value={value} onChangeText={onChange}
+                  keyboardType="number-pad" placeholder="غير محدد" textAlign="right" />
+            )}
+          />
+        </View>
+
+        <View style={styles.field}>
+          <Text style={styles.label}>سنوات الخبرة في التوظيف واستقطاب المواهب</Text>
+          <Controller control={control} name="recruitmentYears"
+            render={({ field: { onChange, value } }) => (
+                <TextInput style={styles.input} value={value} onChangeText={onChange}
+                  keyboardType="decimal-pad" placeholder="غير محدد" textAlign="right" />
+            )}
+          />
+        </View>
+
+        <View style={styles.field}>
+          <Text style={styles.label}>هل لديك خبرة في تخطيط القوى العاملة؟</Text>
+          <Controller control={control} name="workforcePlanningExperience"
+            render={({ field: { onChange, value } }) => (
+                <View style={{ flexDirection: 'row-reverse', gap: 8 }}>
+                  {[['', 'غير محدد'], ['yes', 'نعم'], ['no', 'لا']].map(([code, title]) => (
+                    <Pressable key={title} accessibilityRole="radio" accessibilityState={{ checked: value === code }}
+                      onPress={() => onChange(code)}
+                      style={[styles.testButton, { flex: 1 }, value === code && { backgroundColor: '#D1FAE5', borderColor: '#059669' }]}>
+                      <Text style={styles.testButtonText}>{title}</Text>
+                    </Pressable>
+                  ))}
+                </View>
+            )}
+          />
+        </View>
+
+        <View style={styles.field}>
+          <Text style={styles.label}>فترة الإشعار بالأيام أو اكتب فوري</Text>
           <Controller
             control={control}
             name="noticePeriod"
@@ -453,6 +524,7 @@ export default function SettingsScreen() {
 
         <View style={styles.field}>
           <Text style={styles.label}>رابط حساب لنكد إن (LinkedIn URL)</Text>
+          <Text style={styles.switchDescription}>انسخ رابط ملفك الشخصي من LinkedIn واحفظ الإعدادات. بدون الرابط يتعذر إكمال النماذج التي تشترطه.</Text>
           <Controller
             control={control}
             name="linkedinUrl"
@@ -538,28 +610,6 @@ export default function SettingsScreen() {
         <View style={styles.switchRow}>
           <Controller
             control={control}
-            name="manualTapToAvoidCaptcha"
-            render={({ field: { onChange, value } }) => (
-              <Switch
-                value={value}
-                onValueChange={onChange}
-                trackColor={{ false: '#cbd5e1', true: '#059669' }}
-              />
-            )}
-          />
-          <View style={styles.switchTextWrap}>
-            <Text style={styles.switchTitle}>ضغط يدوي بإصبعك قبل الإرسال (اختياري)</Text>
-            <Text style={styles.switchDesc}>
-              مطفأ افتراضياً لأن التطبيق يستخدم الآن لمس iOS الحقيقي (TouchSynth — isTrusted=true) تلقائياً دون تدخل. فعّله فقط إذا أردت الضغط بيدك على التقديم والإرسال.
-            </Text>
-          </View>
-        </View>
-
-        <View style={styles.divider} />
-
-        <View style={styles.switchRow}>
-          <Controller
-            control={control}
             name="dryRunMode"
             render={({ field: { onChange, value } }) => (
               <Switch
@@ -594,7 +644,7 @@ export default function SettingsScreen() {
           <View style={styles.switchTextWrap}>
             <Text style={styles.switchTitle}>تقديم تلقائي على الوظائف الخارجية (غير التقديم السهل)</Text>
             <Text style={styles.switchDesc}>
-              يضغط زر «التقدم ↗» بلمس حقيقي ويفتح موقع الشركة تلقائياً ليقرأ الوكيل الذكي النموذج ويعبّئه ويقدّم، ويحفظ الرابط إذا تطلب الموقع تسجيل دخول أو رفع ملف.
+              يفتح موقع الشركة تلقائياً ليقرأ الوكيل الذكي النموذج ويعبّئه ويقدّم، ويحفظ الرابط إذا تطلب الموقع تسجيل دخول أو رفع ملف.
             </Text>
           </View>
         </View>
@@ -623,14 +673,14 @@ export default function SettingsScreen() {
       </View>
 
       <Pressable
-        disabled={isSubmitting}
+        disabled={isSubmitting || busy}
         onPress={handleSubmit(onSubmit)}
         style={({ pressed }) => [
           styles.saveButton,
           pressed && styles.saveButtonPressed,
         ]}
       >
-        <Text style={styles.saveButtonText}>{t('settings.save')}</Text>
+        <Text style={styles.saveButtonText}>{busy ? 'يتاح الحفظ بعد انتهاء الدفعة' : t('settings.save')}</Text>
       </Pressable>
 
       {savedNotice && (
@@ -641,6 +691,7 @@ export default function SettingsScreen() {
 }
 
 const styles = StyleSheet.create({
+  switchDescription: { fontSize: 14, lineHeight: 22, color: '#475569', textAlign: 'right' },
   screen: {
     flex: 1,
     backgroundColor: '#f8fafc',

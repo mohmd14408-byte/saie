@@ -1,5 +1,5 @@
 import * as Sentry from '@sentry/react-native';
-import { and, desc, eq, gte, inArray } from 'drizzle-orm';
+import { and, desc, eq, gte, lt, ne, inArray } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/expo-sqlite';
 import { openDatabaseSync } from 'expo-sqlite';
 import * as schema from './schema';
@@ -23,7 +23,8 @@ export function normalizeCompanyName(company: string): string {
 }
 
 export function todayDateString(): string {
-  return new Date().toISOString().slice(0, 10);
+  const now = new Date();
+  return [now.getFullYear(), now.getMonth()+1, now.getDate()].map(x => String(x).padStart(2, '0')).join('-');
 }
 
 /**
@@ -102,7 +103,7 @@ export async function hasRecordedJobForMode(
       and(
         eq(applications.jobExternalId, jobExternalId),
         eq(applications.isDryRun, isDryRun),
-        inArray(applications.status, ['applied', 'dry_run', 'manual_required'])
+        inArray(applications.status, ['applied', 'dry_run'])
       )
     )
     .limit(1);
@@ -144,11 +145,17 @@ export async function upsertApplicationRecord(input: {
     .onConflictDoUpdate({
       target: [applications.jobExternalId, applications.isDryRun],
       set: {
+        jobUrl: row.jobUrl,
+        title: row.title,
+        company: row.company,
+        companyNormalized: row.companyNormalized,
+        city: row.city,
         status: row.status,
         reason: row.reason,
         appliedDate: row.appliedDate,
         createdAt: row.createdAt,
       },
+      setWhere: ne(applications.status, 'applied'),
     });
 }
 
@@ -170,11 +177,15 @@ export interface DailySummaryStats {
 }
 
 export async function getTodaySummaryStats(): Promise<DailySummaryStats> {
-  const today = todayDateString();
+  // Existing rows used UTC dates. Count by timestamps so old and new rows agree.
+  const start = new Date();
+  start.setHours(0, 0, 0, 0);
+  const end = new Date(start);
+  end.setDate(end.getDate() + 1);
   const rows = await db
     .select()
     .from(applications)
-    .where(eq(applications.appliedDate, today));
+    .where(and(gte(applications.createdAt, start.getTime()), lt(applications.createdAt, end.getTime())));
 
   let applied = 0;
   let dryRun = 0;

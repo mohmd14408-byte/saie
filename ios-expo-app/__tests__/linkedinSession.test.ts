@@ -320,7 +320,7 @@ describe('apply script, AI Form Agent & settings helpers', () => {
       },
       DEFAULT_SETTINGS
     );
-    expect(currentEn).toBeNull();
+    expect(currentEn).toMatchObject({ canAnswer: false, value: '' });
 
     const currentAr = resolveKnownProfileField(
       {
@@ -331,7 +331,7 @@ describe('apply script, AI Form Agent & settings helpers', () => {
       },
       DEFAULT_SETTINGS
     );
-    expect(currentAr).toBeNull();
+    expect(currentAr).toMatchObject({ canAnswer: false, value: '' });
 
     const ambiguousSalary = resolveKnownProfileField(
       {
@@ -345,7 +345,7 @@ describe('apply script, AI Form Agent & settings helpers', () => {
     expect(ambiguousSalary).toBeNull();
   });
 
-  it('fills LinkedIn URL, GitHub URL, and referral source when configured, and leaves blank URLs to agent/user', () => {
+  it('fills LinkedIn URL, GitHub URL, and referral source when configured, and keeps missing LinkedIn URLs out of generated answers', () => {
     const withLinks = {
       ...DEFAULT_SETTINGS,
       linkedinUrl: 'https://www.linkedin.com/in/mohammed-albahlal',
@@ -379,7 +379,7 @@ describe('apply script, AI Form Agent & settings helpers', () => {
         { id: 'li_empty', kind: 'text', label: 'LinkedIn', required: false },
         DEFAULT_SETTINGS
       )
-    ).toBeNull();
+    ).toMatchObject({ canAnswer: false, value: '' });
 
     expect(
       resolveKnownProfileField(
@@ -451,7 +451,7 @@ describe('apply script, AI Form Agent & settings helpers', () => {
     ).toEqual({ id: 'n5', canAnswer: true, value: 'Mohammed Albahlal' });
   });
 
-  it('uses humanTap single-click touch cascade, manualTapToAvoidCaptcha, pageContext, and combobox handling in injected scripts', () => {
+  it('uses humanTap single-click touch cascade, no manual prompts, pageContext, and combobox handling in injected scripts', () => {
     const processJs = buildProcessCurrentJobScript({
       runId: 'run_human_1',
       dryRun: true,
@@ -462,8 +462,8 @@ describe('apply script, AI Form Agent & settings helpers', () => {
     const fillJs = buildFillCurrentPageFormScript();
 
     expect(processJs).toContain('async function humanTap');
-    expect(processJs).toContain('var MANUAL_TAP = true');
-    expect(processJs).toContain('showTapPrompt');
+    expect(processJs).not.toContain('var MANUAL_TAP = true');
+    expect(processJs).not.toContain('showTapPrompt');
     expect(processJs).toContain('extractPageContext');
     expect(processJs).toContain("kind: 'combobox'");
     expect(processJs).not.toContain('clickSafely');
@@ -650,7 +650,7 @@ describe('captcha detection, human-like tap, and field scanning', () => {
     expect(fit?.value).toContain('CIPD Level 3');
   });
 
-  it('recognizes Quick Apply (التقديم السريع), standalone Yes/No radios, toggle pairs, and OTP AutoFill wait in injected scripts', () => {
+  it('recognizes Quick Apply (التقديم السريع), standalone Yes/No radios, toggle pairs, and unavailable OTP reporting in injected scripts', () => {
     const extractJs = buildExtractJobsScript('الرياض', true);
     const processJs = buildProcessCurrentJobScript({
       runId: 'run_quick_otp',
@@ -675,11 +675,11 @@ describe('captcha detection, human-like tap, and field scanning', () => {
     expect(processJs).toContain('التقديم السريع');
     expect(processJs).toContain('data-sai-radio-group');
     expect(processJs).toContain('data-sai-toggle-group');
-    expect(processJs).toContain('function waitForOtpEntry');
+    expect(processJs).toContain('function rejectMissingOtp');
     expect(processJs).toContain('one-time-code');
     expect(processJs).toContain("type: 'OTP_REQUIRED'");
-    expect(processJs).toContain("type: 'OTP_FILLED'");
-    expect(extJs).toContain('waitForOtpEntry');
+    expect(processJs).not.toContain("type: 'OTP_FILLED'");
+    expect(extJs).toContain('rejectMissingOtp');
   });
 
   it('answers CV-grounded education, employer, and Yes/No screening questions truthfully even when not in Settings', () => {
@@ -793,17 +793,17 @@ describe('captcha detection, human-like tap, and field scanning', () => {
     expect(processJs).toContain('select__control');
     expect(processJs).toContain('security[-_]?input');
     expect(processJs).toContain('ota');
-    expect(processJs).toContain('await humanTap(firstBox)');
-    expect(processJs).toContain('otp.verify_click');
+    expect(processJs).toContain('rejectMissingOtp(container)');
+    expect(processJs).not.toContain('otp.verify_click');
 
-    // Guaranteed final Submit (including Registration submit + 3 retries)
+    // Guaranteed final Submit (including Registration submit + 2 attempts)
     expect(processJs).toContain('async function findEasySubmitButton');
     expect(processJs).toContain('submit registration');
     expect(processJs).toContain('تأكيد التسجيل');
-    expect(processJs).toContain('submitTry <= 3');
+    expect(processJs).toContain('submitTry <= 2');
     expect(extJs).toContain('async function findExtSubmitButton');
     expect(extJs).toContain('allowRegSubmit');
-    expect(extJs).toContain('extSubTry <= 3');
+    expect(extJs).toContain('extSubTry <= 2');
   });
 
   it('handles Arabic hamza normalization, last job title, CIPD, and truthful CV fallback for Yes/No, years, and open-ended experience prompts', () => {
@@ -911,8 +911,8 @@ describe('captcha detection, human-like tap, and field scanning', () => {
 
     // Active form watchdog probe script
     expect(probeJs).toContain("type: 'ACTIVE_FORM_PROBE'");
-    expect(probeJs).toContain('hasEasyModal');
-    expect(probeJs).toContain('hasExternalForm');
+    expect(probeJs).toContain('hasOpenModal');
+    expect(probeJs).toContain('hasActiveForm');
 
     // dismissModalSafely() must ONLY be invoked in DRY_RUN and post-confirmed Submit (2 call sites + 1 definition = 3 occurrences)
     const dismissMatches = processJs.match(/dismissModalSafely\(/g) || [];

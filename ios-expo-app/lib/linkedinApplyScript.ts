@@ -1277,6 +1277,7 @@ const SHARED_FORM_DOM_HELPERS = `
         if (parentCombo && profileKind(labelForControl(scope, parentCombo))) fieldLabel = labelForControl(scope, parentCombo);
       }
       var profile = profileKind(fieldLabel);
+      var notice = /notice period|(?:مدة|فترة) ال[اإ]شعار/i.test(fieldLabel);
       var retryLocation = false;
       if (profile === 'location' && el.tagName === 'INPUT') {
         isCombobox = isCombobox || hasLocationSuggestions(el);
@@ -1355,7 +1356,14 @@ const SHARED_FORM_DOM_HELPERS = `
       }
 
       if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
-        if (!retryLocation && el.value && el.value.trim().length > 0 && !el.dataset.saiFilled) continue;
+
+        var staleNotice = notice && /^(immediate(?:ly)?|فوري|فوراً)$/i.test(normalize(el.value));
+        var retryText = (notice || profile === 'linkedin') &&
+          (staleNotice || el.getAttribute('aria-invalid') === 'true' || !normalize(el.value));
+        if (retryText) {
+          delete el.dataset.saiFilled;
+        }
+        if (!retryLocation && !retryText && normalize(el.value)) continue;
         if (el.dataset.saiFilled) continue;
       } else if (el.isContentEditable || role === 'textbox') {
         if (el.textContent && el.textContent.trim().length > 0 && !el.dataset.saiFilled) continue;
@@ -1377,6 +1385,7 @@ const SHARED_FORM_DOM_HELPERS = `
         : (el.isContentEditable || role === 'textbox'
           ? 'text'
           : (inputType === 'number' || el.getAttribute('inputmode') === 'numeric' || el.getAttribute('inputmode') === 'decimal' ? 'number' : 'text'));
+      if (notice && /in days|بالأيام|بالايام|decimal number/i.test(lbl + ' ' + (extractFieldErrorText(el) || ''))) kind = 'number';
       fields.push({
         id: fid,
         kind: kind,
@@ -1733,6 +1742,7 @@ const SHARED_FORM_DOM_HELPERS = `
     }
 
     var filledCount = 0;
+    var missingReasons = [];
     var unanswerableReason = null;
     var failedQuestionLabel = null;
 
@@ -1782,9 +1792,12 @@ const SHARED_FORM_DOM_HELPERS = `
         ans = Object.assign({}, ans, { value: countryForForm(target, f, ans.value) });
       }
       if (!ans || !ans.canAnswer) {
-        if (f.required && !unanswerableReason) {
-          unanswerableReason = (ans && ans.skipReason) || ('لا توجد إجابة للسؤال: ' + f.label.slice(0, 80));
-          failedQuestionLabel = f.label.slice(0, 100);
+        if (f.required) {
+          var missing = (ans && ans.skipReason) || ('لا توجد إجابة للسؤال: ' + f.label.slice(0, 80));
+          if (!unanswerableReason) {
+            unanswerableReason = missing;
+            failedQuestionLabel = f.label.slice(0, 100);
+          } else if (missing !== unanswerableReason && missingReasons.indexOf(missing) === -1) missingReasons.push(missing);
         }
         continue;
       }
@@ -1843,6 +1856,15 @@ const SHARED_FORM_DOM_HELPERS = `
           }
           continue;
         }
+        var checkText = kind === 'linkedin' || /notice period|(?:مدة|فترة) ال[اإ]شعار/i.test(f.label);
+        if (checkText && Number(el.dataset.saiTextTries || 0) >= 2) {
+          if (f.required && !unanswerableReason) {
+            failedQuestionLabel = f.label.slice(0, 100);
+            unanswerableReason = failedQuestionLabel + ' — ' + (extractFieldErrorText(el) || 'لم يقبل الحقل الإجابة بعد محاولتين');
+          }
+          continue;
+        }
+        if (checkText) el.dataset.saiTextTries = String(Number(el.dataset.saiTextTries || 0) + 1);
         if (el.isContentEditable) {
           await scrollInsideModalSafely(el);
           el.textContent = cleanVal;
@@ -1968,7 +1990,7 @@ const SHARED_FORM_DOM_HELPERS = `
 
     return {
       filledCount: filledCount,
-      unanswerableReason: unanswerableReason,
+      unanswerableReason: missingReasons.length ? [unanswerableReason].concat(missingReasons).join(' • ') : unanswerableReason,
       failedQuestionLabel: failedQuestionLabel
     };
   }
@@ -2888,6 +2910,13 @@ export function buildProcessCurrentJobScript(options: {
           return;
         }
 
+        var invalidControl = deepAll('input:invalid, select:invalid, textarea:invalid, [aria-invalid="true"]', container).filter(isVisible)[0];
+        if (invalidControl) {
+          post({ type: 'JOB_FAILED', errorCode: 'INVALID_FIELD', resolvedJobId: resolvedJobId,
+            questionLabel: labelForControl(container, invalidControl),
+            reason: extractFieldErrorText(invalidControl) || invalidControl.validationMessage || 'رفض النموذج قيمة الحقل' });
+          return;
+        }
         if (DRY_RUN) {
           await dismissModalSafely();
           post({
@@ -3638,18 +3667,6 @@ export function buildAutoFillExternalCareerScript(options: {
       }
       // A form's own navigation wins over sticky Apply links from the job description.
       if (submitBtn) {
-        if (DRY_RUN) {
-          post({
-            type: 'JOB_DRY_RUN_OK',
-            reason: totalFilled > 0
-              ? ('نجحت التجربة (موقع خارجي) — عبّأ الوكيل ' + totalFilled + ' حقول ووصل لزر الإرسال')
-              : 'نجحت التجربة (موقع خارجي) — تم فتح نموذج الشركة والوصول لزر الإرسال',
-            externalUrl: location.href,
-            resolvedJobId: RESOLVED_JOB_ID
-          });
-          return;
-        }
-
         if (needsResumeFile) {
           post({
             type: 'JOB_MANUAL_REQUIRED',
@@ -3662,6 +3679,23 @@ export function buildAutoFillExternalCareerScript(options: {
           return;
         }
 
+
+        var blocked = currentValidation(container);
+        if (blocked) {
+          post({type: 'JOB_FAILED', reason: blocked, errorCode: 'INVALID_FIELD', externalUrl: location.href, resolvedJobId: RESOLVED_JOB_ID});
+          return;
+        }
+        if (DRY_RUN) {
+          post({
+            type: 'JOB_DRY_RUN_OK',
+            reason: totalFilled > 0
+              ? ('نجحت التجربة (موقع خارجي) — عبّأ الوكيل ' + totalFilled + ' حقول ووصل لزر الإرسال')
+              : 'نجحت التجربة (موقع خارجي) — تم فتح نموذج الشركة والوصول لزر الإرسال',
+            externalUrl: location.href,
+            resolvedJobId: RESOLVED_JOB_ID
+          });
+          return;
+        }
 
         var confirmed = false;
         for (var extSubTry = 1; extSubTry <= 2; extSubTry++) {

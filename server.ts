@@ -160,15 +160,34 @@ async function startServer() {
       const collected = (await collectExpoProjectFiles(EXPO_PROJECT_DIR)).filter(
         (f) => f.path !== 'package-lock.json'
       );
-      const latestMtime = collected.reduce((max, f) => Math.max(max, f.mtimeMs), 0);
+      let latestMtime = collected.reduce((max, f) => Math.max(max, f.mtimeMs), 0);
       const files = collected.map(({ path: filePath, content, sizeBytes, mtimeMs }) => ({
         path: filePath,
         content,
         sizeBytes,
         updatedAt: new Date(mtimeMs).toISOString(),
       }));
-      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+
+      try {
+        const serverPath = path.resolve(__dirname, 'server.ts');
+        const [serverBuf, serverStat] = await Promise.all([
+          fs.readFile(serverPath),
+          fs.stat(serverPath),
+        ]);
+        latestMtime = Math.max(latestMtime, serverStat.mtimeMs);
+        files.push({
+          path: 'server.ts',
+          content: serverBuf.toString('utf8'),
+          sizeBytes: serverBuf.byteLength,
+          updatedAt: new Date(serverStat.mtimeMs).toISOString(),
+        });
+      } catch {
+        // Ignore if server.ts is unavailable
+      }
+
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
       res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
       res.json({
         step: 3,
         projectName: 'sai-ios',
@@ -194,8 +213,9 @@ async function startServer() {
         // Ignore if server.ts is unavailable in bundled mode
       }
       const buffer = await zip.generateAsync({ type: 'nodebuffer' });
-      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
       res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
       res.setHeader('Content-Type', 'application/zip');
       res.setHeader(
         'Content-Disposition',
@@ -231,34 +251,96 @@ async function startServer() {
     try {
       await fs.mkdir(INCOMING_FIXES_DIR, { recursive: true });
       const entries = await fs.readdir(INCOMING_FIXES_DIR, { withFileTypes: true });
-      const items: Array<{ name: string; sizeBytes: number; updatedAt: string }> = [];
+      const items: Array<{
+        name: string;
+        sizeBytes: number;
+        updatedAt: string;
+        extractedCount?: number;
+      }> = [];
       for (const entry of entries) {
         if (!entry.isFile()) continue;
         const full = path.resolve(INCOMING_FIXES_DIR, entry.name);
         if (!full.startsWith(INCOMING_FIXES_DIR + path.sep)) continue;
         const stat = await fs.stat(full);
+        let extractedCount: number | undefined;
+        if (entry.name.toLowerCase().endsWith('.zip')) {
+          const folderName = entry.name.replace(/\.zip$/i, '') || 'archive';
+          const extractRoot = path.resolve(INCOMING_FIXES_DIR, 'extracted', folderName);
+          if (extractRoot.startsWith(INCOMING_FIXES_DIR + path.sep)) {
+            try {
+              const countFiles = async (dir: string): Promise<number> => {
+                const list = await fs.readdir(dir, { withFileTypes: true });
+                let total = 0;
+                for (const item of list) {
+                  const child = path.resolve(dir, item.name);
+                  if (!child.startsWith(extractRoot + path.sep)) continue;
+                  if (item.isDirectory()) total += await countFiles(child);
+                  else if (item.isFile()) total += 1;
+                }
+                return total;
+              };
+              extractedCount = await countFiles(extractRoot);
+            } catch {
+              extractedCount = 0;
+            }
+          }
+        }
         items.push({
           name: entry.name,
           sizeBytes: stat.size,
           updatedAt: stat.mtime.toISOString(),
+          extractedCount,
         });
       }
       items.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.setHeader('Pragma', 'no-cache');
       res.json({ files: items });
     } catch {
       res.status(500).json({ error: 'تعذر قراءة قائمة الملفات المرفوعة.' });
     }
   });
 
+  const rawUploadParser = express.raw({
+    type: 'application/octet-stream',
+    limit: '50mb',
+  });
+  const jsonUploadParser = express.json({ limit: '65mb' });
+
   app.post(
     '/api/incoming-fixes/upload',
-    express.json({ limit: '25mb' }),
+    (req, res, next) => {
+      const contentType = String(req.headers['content-type'] || '').toLowerCase();
+      if (contentType.includes('application/octet-stream')) {
+        rawUploadParser(req, res, next);
+      } else {
+        jsonUploadParser(req, res, next);
+      }
+    },
     async (req, res) => {
       try {
-        const rawFilename = req.body?.filename;
-        const base64 = req.body?.base64;
+        let rawFilename = '';
+        let buffer: Buffer;
 
-        if (typeof rawFilename !== 'string' || typeof base64 !== 'string' || !base64) {
+        if (Buffer.isBuffer(req.body)) {
+          const headerName = String(req.headers['x-upload-filename'] || '');
+          try {
+            rawFilename = decodeURIComponent(headerName);
+          } catch {
+            rawFilename = headerName;
+          }
+          buffer = req.body;
+        } else {
+          rawFilename = typeof req.body?.filename === 'string' ? req.body.filename : '';
+          const base64 = typeof req.body?.base64 === 'string' ? req.body.base64 : '';
+          if (!base64) {
+            res.status(400).json({ error: 'اسم الملف أو محتواه غير صالح.' });
+            return;
+          }
+          buffer = Buffer.from(base64, 'base64');
+        }
+
+        if (!rawFilename || buffer.length === 0) {
           res.status(400).json({ error: 'اسم الملف أو محتواه غير صالح.' });
           return;
         }
@@ -272,9 +354,8 @@ async function startServer() {
           return;
         }
 
-        const buffer = Buffer.from(base64, 'base64');
-        if (buffer.length === 0 || buffer.length > 20 * 1024 * 1024) {
-          res.status(400).json({ error: 'حجم الملف يجب أن يكون أقل من 20 ميغابايت.' });
+        if (buffer.length > 50 * 1024 * 1024) {
+          res.status(400).json({ error: 'حجم الملف يجب أن يكون أقل من 50 ميغابايت.' });
           return;
         }
 
@@ -286,8 +367,19 @@ async function startServer() {
         }
 
         await fs.writeFile(targetPath, buffer);
+        const writtenStat = await fs.stat(targetPath);
+        if (writtenStat.size !== buffer.length) {
+          res.status(500).json({ error: 'فشل التحقق من حفظ الملف كاملاً على القرص.' });
+          return;
+        }
 
         const extractedFiles: string[] = [];
+        let totalExtractedBytes = 0;
+        const MAX_EXTRACTED_FILES = 1000;
+        const MAX_EXTRACTED_BYTES = 100 * 1024 * 1024;
+        const SKIP_SEGMENT_RE =
+          /(^|\/)(node_modules|\.git|\.expo|dist|Pods|__MACOSX|build|\.DS_Store)(\/|$)/i;
+
         if (ext === '.zip') {
           const zip = await JSZip.loadAsync(buffer);
           const folderName = safeName.replace(/\.zip$/i, '') || 'archive';
@@ -302,30 +394,32 @@ async function startServer() {
           const zipEntries = Object.values(zip.files);
           for (const entry of zipEntries) {
             if (entry.dir) continue;
-            const norm = entry.name.replace(/\\/g, '/');
+            const norm = entry.name.replace(/\\/g, '/').replace(/^\/+/, '');
             if (
+              !norm ||
+              norm.includes('\0') ||
               norm.includes('..') ||
-              norm.startsWith('/') ||
-              norm.startsWith('__MACOSX/') ||
-              norm.includes('/node_modules/') ||
-              norm.includes('/.git/')
+              SKIP_SEGMENT_RE.test(norm)
             ) {
               continue;
             }
             const outFile = path.resolve(extractRoot, norm);
             if (!outFile.startsWith(extractRoot + path.sep)) continue;
-            await fs.mkdir(path.dirname(outFile), { recursive: true });
             const contentBuf = await entry.async('nodebuffer');
+            totalExtractedBytes += contentBuf.byteLength;
+            if (totalExtractedBytes > MAX_EXTRACTED_BYTES) break;
+            await fs.mkdir(path.dirname(outFile), { recursive: true });
             await fs.writeFile(outFile, contentBuf);
             extractedFiles.push(norm);
-            if (extractedFiles.length >= 200) break;
+            if (extractedFiles.length >= MAX_EXTRACTED_FILES) break;
           }
         }
 
         res.json({
           ok: true,
+          verifiedOnDisk: true,
           filename: safeName,
-          sizeBytes: buffer.length,
+          sizeBytes: writtenStat.size,
           extractedCount: extractedFiles.length,
           extractedFiles: extractedFiles.slice(0, 30),
         });

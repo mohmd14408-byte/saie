@@ -31,6 +31,7 @@ interface IncomingFixItem {
   name: string;
   sizeBytes: number;
   updatedAt: string;
+  extractedCount?: number;
 }
 
 type SimTab = 'home' | 'linkedin' | 'history' | 'cv' | 'settings';
@@ -43,7 +44,7 @@ export function ExpoIosStudioView() {
   const [refreshingFiles, setRefreshingFiles] = useState(false);
   const [filesError, setFilesError] = useState<string | null>(null);
   const [sourceUpdatedAt, setSourceUpdatedAt] = useState<string | null>(null);
-  const [downloadVersion, setDownloadVersion] = useState<number>(() => Date.now());
+  const [downloadingZip, setDownloadingZip] = useState(false);
   const [copied, setCopied] = useState(false);
 
   // Incoming fix (.zip / .patch) uploader state
@@ -61,7 +62,9 @@ export function ExpoIosStudioView() {
 
   const refreshUploadedFixes = async () => {
     try {
-      const res = await fetch('/api/incoming-fixes');
+      const res = await fetch(`/api/incoming-fixes?t=${Date.now()}`, {
+        cache: 'no-store',
+      });
       if (!res.ok) return;
       const data = await res.json();
       if (Array.isArray(data?.files)) {
@@ -93,7 +96,6 @@ export function ExpoIosStudioView() {
       const list: ExpoProjectFile[] = Array.isArray(data?.files) ? data.files : [];
       setFiles(list);
       setSourceUpdatedAt(typeof data?.updatedAt === 'string' ? data.updatedAt : null);
-      setDownloadVersion(stamp);
       setSelectedPath((prev) =>
         list.length > 0 && !list.some((f) => f.path === prev) ? list[0].path : prev
       );
@@ -109,7 +111,39 @@ export function ExpoIosStudioView() {
 
   useEffect(() => {
     void fetchProjectFiles(false);
+    const onFocus = () => {
+      void fetchProjectFiles(true);
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
   }, []);
+
+  const handleDownloadZip = async () => {
+    setDownloadingZip(true);
+    try {
+      const stamp = Date.now();
+      const res = await fetch(`/api/expo-project/download?v=${stamp}`, {
+        cache: 'no-store',
+      });
+      if (!res.ok) throw new Error('تعذر تحميل ملف ZIP.');
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'sai-ios-expo.zip';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+      void fetchProjectFiles(true);
+    } catch (err) {
+      setFilesError(
+        err instanceof Error ? err.message : 'تعذر تحميل ملف المشروع.'
+      );
+    } finally {
+      setDownloadingZip(false);
+    }
+  };
 
   const formattedUpdatedAt = useMemo(() => {
     if (!sourceUpdatedAt) return null;
@@ -171,38 +205,30 @@ export function ExpoIosStudioView() {
     try {
       const results: string[] = [];
       for (const file of Array.from(fileList)) {
-        const buffer = await file.arrayBuffer();
-        const bytes = new Uint8Array(buffer);
-        let binary = '';
-        const chunkSize = 0x8000;
-        for (let i = 0; i < bytes.length; i += chunkSize) {
-          binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-        }
-        const base64 = btoa(binary);
-
         const res = await fetch('/api/incoming-fixes/upload', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            filename: file.name,
-            base64,
-          }),
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            'X-Upload-Filename': encodeURIComponent(file.name),
+          },
+          body: file,
         });
-        const data = await res.json();
+        const data = await res.json().catch(() => ({}));
         if (!res.ok) {
           throw new Error(data?.error || `فشل رفع ${file.name}`);
         }
+        const sizeKb = Math.max(1, Math.round((data.sizeBytes || file.size) / 1024));
         results.push(
           data.extractedCount > 0
-            ? `${data.filename} (تم فك ${data.extractedCount} ملف)`
-            : data.filename
+            ? `${data.filename} (${sizeKb} KB · تم فك وحفظ ${data.extractedCount} ملف)`
+            : `${data.filename} (${sizeKb} KB)`
         );
       }
 
       await refreshUploadedFixes();
       setUploadFeedback({
         type: 'ok',
-        text: `تم رفع وحفظ: ${results.join(' + ')} — أرسل لي الآن في الشات «رفعت الملفات» وسأراجعها وأطبّقها فوراً!`,
+        text: `تم الحفظ والتحقق على القرص: ${results.join(' + ')} — أرسل لي الآن في الشات «أضفت السورس» وسأعتمده مباشرة في المشروع.`,
       });
     } catch (err) {
       setUploadFeedback({
@@ -262,15 +288,15 @@ export function ExpoIosStudioView() {
               <span>{refreshingFiles ? 'جاري التحديث...' : 'تحديث السورس كود'}</span>
             </button>
 
-            <a
-              href={`/api/expo-project/download?v=${downloadVersion}`}
-              download="sai-ios-expo.zip"
-              onClick={() => setDownloadVersion(Date.now())}
-              className="min-h-[48px] inline-flex items-center justify-center gap-2 px-5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold transition-colors whitespace-nowrap"
+            <button
+              type="button"
+              onClick={() => void handleDownloadZip()}
+              disabled={downloadingZip}
+              className="min-h-[48px] inline-flex items-center justify-center gap-2 px-5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-sm font-bold transition-colors whitespace-nowrap cursor-pointer"
             >
               <Download className="w-4 h-4" />
-              <span>تحميل مشروع سعي الكامل ZIP</span>
-            </a>
+              <span>{downloadingZip ? 'جاري تجهيز أحدث ZIP...' : 'تحميل مشروع سعي الكامل ZIP'}</span>
+            </button>
           </div>
         </div>
 
@@ -312,17 +338,16 @@ export function ExpoIosStudioView() {
         </div>
       </section>
 
-      {/* Incoming Fix Uploader (.zip & .patch) */}
+      {/* Full Source Code Uploader (.zip & patches) */}
       <section className="bg-white dark:bg-slate-900 border-2 border-dashed border-emerald-300 dark:border-emerald-800 rounded-2xl p-5 space-y-3.5">
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
           <div className="space-y-1">
             <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
               <Upload className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-              <span>رفع ملفات الإصلاح (ZIP أو Patch)</span>
+              <span>رفع السورس كود الكامل بعد التعديل (ZIP أو Patch)</span>
             </h2>
             <p className="text-xs text-slate-600 dark:text-slate-400">
-              اختر ملف <span className="font-mono">.zip</span> و/أو ملف{' '}
-              <span className="font-mono">.patch</span> من جهازك ليُحفظ مباشرة في مساحة العمل وأقرأه وأطبّقه لك فوراً.
+              ارفع ملف <span className="font-mono">.zip</span> للمشروع بالكامل (حتى 50MB) — يُحفظ ويُفك ضغطه مباشرة على القرص مع التحقق الفوري (ويتجاهل <span className="font-mono">node_modules</span> تلقائياً).
             </p>
           </div>
 
@@ -342,7 +367,7 @@ export function ExpoIosStudioView() {
             className="min-h-[44px] inline-flex items-center justify-center gap-2 px-5 rounded-xl bg-slate-900 dark:bg-emerald-600 hover:bg-slate-800 dark:hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Upload className="w-4 h-4" />
-            <span>{uploadingFix ? 'جاري الرفع والحفظ...' : 'اختر ملفات ZIP / Patch للرفع'}</span>
+            <span>{uploadingFix ? 'جاري الرفع والحفظ...' : 'رفع السورس كود الكامل (ZIP)'}</span>
           </button>
         </div>
 
@@ -361,7 +386,7 @@ export function ExpoIosStudioView() {
         {uploadedFixes.length > 0 && (
           <div className="space-y-1.5 pt-1">
             <div className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
-              الملفات المحفوظة حالياً في مساحة العمل ({uploadedFixes.length}):
+              الملفات المحفوظة فعلياً على القرص ({uploadedFixes.length}):
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               {uploadedFixes.map((item) => (
@@ -375,7 +400,11 @@ export function ExpoIosStudioView() {
                       {item.name}
                     </span>
                     <span className="text-[10px] font-mono text-slate-500 shrink-0">
-                      ({Math.max(1, Math.round(item.sizeBytes / 1024))} KB)
+                      ({Math.max(1, Math.round(item.sizeBytes / 1024))} KB
+                      {typeof item.extractedCount === 'number' && item.extractedCount > 0
+                        ? ` · ${item.extractedCount} files`
+                        : ''}
+                      )
                     </span>
                   </div>
                   <button

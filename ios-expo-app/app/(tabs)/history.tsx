@@ -19,21 +19,20 @@ const STATUS_META: Record<
 > = {
   applied: { label: 'تم التقديم', color: '#065f46', bg: '#ecfdf5' },
   dry_run: { label: 'تجربة ناجحة', color: '#92400e', bg: '#fffbeb' },
-  manual_required: { label: 'تحتاج تدخل يدوي', color: '#9a3412', bg: '#fff7ed' },
+  manual_required: { label: 'تخطي سابق', color: '#9a3412', bg: '#fff7ed' },
   skipped: { label: 'تم التخطي', color: '#475569', bg: '#f1f5f9' },
   failed: { label: 'فشل', color: '#9f1239', bg: '#fff1f2' },
 };
 
 export default function HistoryScreen() {
   const { t } = useTranslation();
-  const { history, retrySingleJob, openJobManually, phase } = useRunContext();
+  const { settings, history, retrySingleJob, openJobManually, phase } = useRunContext();
   const [filter, setFilter] = useState<HistoryFilter>('all');
   const [exportNote, setExportNote] = useState<string | null>(null);
 
   const isRunning =
     phase === 'searching' ||
     phase === 'processing' ||
-    phase === 'paused_manual' ||
     phase === 'waiting_delay';
 
   const filtered = useMemo(() => {
@@ -68,7 +67,9 @@ export default function HistoryScreen() {
 
   const renderItem = ({ item }: { item: ApplicationRow }) => {
     const meta = STATUS_META[item.status] ?? STATUS_META.skipped;
-    const canRetry = item.status !== 'applied' && !isRunning;
+    const canRetry = item.status !== 'applied' && !isRunning && !history.some(
+      row => row.jobExternalId === item.jobExternalId && row.status === 'applied'
+    );
 
     return (
       <View style={styles.card}>
@@ -94,7 +95,7 @@ export default function HistoryScreen() {
               onPress={() => retrySingleJob(item)}
               style={styles.retryButton}
             >
-              <Text style={styles.retryButtonText}>{t('history.retry')}</Text>
+              <Text style={styles.retryButtonText}>{settings.dryRunMode ? 'إعادة التجربة' : 'إعادة التقديم الفعلي'}</Text>
             </Pressable>
 
             {item.jobUrl ? (

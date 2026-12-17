@@ -37,10 +37,10 @@ jobs:
       - name: Install JavaScript dependencies
         run: npm ci
 
-      - name: Install and verify expo-secure-store
+      - name: Check TypeScript and run application tests
         run: |
-          npx expo install expo-secure-store --npm
-          node -p "require.resolve('expo-secure-store')"
+          npm run typecheck
+          npm test -- --runInBand
 
       - name: Verify JS bundle with Expo Export (iOS)
         run: |
@@ -98,16 +98,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="build-${GITHUB_RUN_NUMBER}"
-          gh release create "$TAG" sai.ipa \
+          TAG="ios-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$TAG" sai.ipa --target "$GITHUB_SHA" \
             --title "سعي iOS — بناء #${GITHUB_RUN_NUMBER}" \
             --notes "ملف sai.ipa غير الموقّع جاهز للتحميل مباشرة من صفحة Releases."
-
-      - name: Upload sai.ipa artifact (optional)
-        uses: actions/upload-artifact@v4
-        continue-on-error: true
-        with:
-          name: sai-ipa
-          path: ios-expo-app/sai.ipa
-          retention-days: 3
-          if-no-files-found: error

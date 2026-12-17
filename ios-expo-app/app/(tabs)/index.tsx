@@ -18,11 +18,6 @@ export default function HomeScreen() {
     processedInBatch,
     batchTarget,
     countdownSeconds,
-    pausedForCaptcha,
-    resumeAfterCaptcha,
-    pausedJob,
-    retryPausedJob,
-    skipPausedJob,
     startBatch,
     stopBatch,
   } = useRunContext();
@@ -30,9 +25,15 @@ export default function HomeScreen() {
   const isRunning =
     phase === 'searching' ||
     phase === 'processing' ||
-    phase === 'paused_manual' ||
     phase === 'waiting_delay';
 
+  const missing = [
+    !settings.linkedinUrl.trim() && 'رابط LinkedIn',
+    !settings.ageYears.trim() && 'العمر',
+    !settings.currentMonthlySalarySar.trim() && 'الراتب الحالي',
+    !settings.recruitmentYears.trim() && 'سنوات التوظيف',
+    !settings.workforcePlanningExperience && 'تخطيط القوى العاملة',
+  ].filter(Boolean);
   const isAuthenticated = sessionState === 'authenticated';
 
   return (
@@ -69,53 +70,16 @@ export default function HomeScreen() {
         <Text style={styles.modeBody}>
           {settings.dryRunMode
             ? 'يمر التطبيق على الوظائف ويفحص النماذج دون ضغط إرسال. يمكنك تغييره من تبويب الإعدادات متى ما أردت.'
-            : 'يقدم تلقائياً بسيرتك المحفوظة في لنكد إن مع فاصل عشوائي 45 إلى 120 ثانية ويتوقف مؤقتاً دون فقدان النموذج عند الحاجة لتدخل يدوي.'}
+            : 'يقدم تلقائياً بسيرتك المحفوظة في لنكد إن مع فاصل عشوائي 45 إلى 120 ثانية بين الطلبات الناجحة. عند تعذّر إكمال طلب، يُسجّل السبب ويتابع الدفعة.'}
         </Text>
       </View>
 
-      {pausedForCaptcha && (
-        <View style={styles.captchaBanner}>
-          <Text style={styles.captchaTitle}>🚨 تحقق أمني مطلوب</Text>
-          <Text style={styles.captchaBody}>
-            افتح تبويب «لنكد إن»، حل الكابتشا في الصفحة، ثم عد هنا واضغط «متابعة الدفعة».
-          </Text>
-          <Pressable onPress={resumeAfterCaptcha} style={styles.resumeButton}>
-            <Text style={styles.resumeButtonText}>متابعة الدفعة</Text>
-          </Pressable>
-        </View>
-      )}
-
-      {pausedJob && !pausedForCaptcha && (
-        <View style={styles.captchaBanner}>
-          <Text style={styles.captchaTitle}>
-            ⏸️ توقف مؤقت — {pausedJob.title}
-          </Text>
-          <Text style={styles.captchaBody}>
-            {pausedJob.errorCode ? `[${pausedJob.errorCode}] ` : ''}
-            {pausedJob.reason}
-            {pausedJob.questionLabel ? `\nالسؤال: ${pausedJob.questionLabel}` : ''}
-          </Text>
-          <View style={{ flexDirection: 'row', gap: 8 }}>
-            <Pressable
-              onPress={() => {
-                router.push('/(tabs)/linkedin');
-                retryPausedJob();
-              }}
-              style={[styles.resumeButton, { flex: 1 }]}
-            >
-              <Text style={styles.resumeButtonText}>إعادة المحاولة</Text>
-            </Pressable>
-            <Pressable
-              onPress={skipPausedJob}
-              style={[
-                styles.resumeButton,
-                { flex: 1, backgroundColor: '#b45309' },
-              ]}
-            >
-              <Text style={styles.resumeButtonText}>تخطي الوظيفة</Text>
-            </Pressable>
-          </View>
-        </View>
+      {missing.length > 0 && !isRunning && (
+        <Pressable style={styles.infoCard} onPress={() => router.push('/(tabs)/settings')} accessibilityRole="button">
+          <Text style={styles.infoTitle}>بيانات ناقصة قد تمنع إكمال بعض الطلبات</Text>
+          <Text style={styles.infoBody}>{missing.join('، ')}</Text>
+          <Text style={styles.profileLink}>أكمل بياناتك في الإعدادات</Text>
+        </Pressable>
       )}
 
       {/* Daily Summary Metrics */}
@@ -179,7 +143,7 @@ export default function HomeScreen() {
         <View
           style={[
             styles.statusCard,
-            phase === 'stopped_security' || phase === 'stopped_failures'
+            phase === 'stopped_security'
               ? styles.statusCardAlert
               : null,
           ]}
@@ -216,8 +180,8 @@ export default function HomeScreen() {
         <Text style={styles.infoTitle}>ضوابط الأمان المفعّلة في «سعي»</Text>
         <Text style={styles.infoBody}>
           • فاصل عشوائي بين 45 و120 ثانية بين كل طلب وآخر مع استراحة طويلة كل 4–5 وظائف.{'\n'}
-          • توقف فوري وإشعار عند ظهور كابتشا أو تحقق أمني أو 3 أخطاء متتالية.{'\n'}
-          • تخطي النماذج ذات الأسئلة الإضافية بدون أي تخمين وتسجيلها «تحتاج تدخل يدوي».{'\n'}
+          • تتوقف الدفعة عند طلب تحقق أمني من لنكد إن.{'\n'}
+          • عند نقص إجابة إلزامية، يتخطى التطبيق الوظيفة ويحفظ السبب في السجل.{'\n'}
           • عدم تكرار نفس الوظيفة أو نفس الشركة خلال 30 يوماً (في التقديم الفعلي).
         </Text>
       </View>
@@ -374,36 +338,5 @@ const styles = StyleSheet.create({
     textAlign: 'right',
     lineHeight: 21,
   },
-  captchaBanner: {
-    backgroundColor: '#fef2f2',
-    borderWidth: 1,
-    borderColor: '#fecaca',
-    borderRadius: 14,
-    padding: 14,
-    gap: 8,
-  },
-  captchaTitle: {
-    fontSize: 15,
-    fontWeight: '700',
-    color: '#991b1b',
-    textAlign: 'right',
-  },
-  captchaBody: {
-    fontSize: 13,
-    color: '#7f1d1d',
-    textAlign: 'right',
-    lineHeight: 20,
-  },
-  resumeButton: {
-    minHeight: 46,
-    backgroundColor: '#059669',
-    borderRadius: 12,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  resumeButtonText: {
-    color: '#ffffff',
-    fontSize: 14,
-    fontWeight: '700',
-  },
+  profileLink: { textAlign: 'right', color: '#047857', fontWeight: '700' },
 });

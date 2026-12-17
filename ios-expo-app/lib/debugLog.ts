@@ -17,8 +17,12 @@ export function debugLog(tag: string, message: string, data?: unknown): void {
       extra = ' [unserializable]';
     }
   }
+  const clean = (message + extra)
+    .replace(/https?:\/\/[^\s"<>]+/gi, value => value.split(/[?#]/)[0])
+    .replace(/gsk_[a-zA-Z0-9_-]+/g, '[hidden]')
+    .replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi, '[email]');
   const time = new Date().toISOString().slice(11, 23);
-  entries = [...entries.slice(-399), { time, tag, message: (message + extra).slice(0, 700) }];
+  entries = [...entries.slice(-399), { time, tag, message: clean.slice(0, 700) }];
   listeners.forEach((fn) => fn());
 }
 

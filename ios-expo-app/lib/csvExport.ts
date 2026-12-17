@@ -5,7 +5,7 @@ import type { ApplicationRow, ApplicationStatus } from '@/db/schema';
 const STATUS_LABELS: Record<ApplicationStatus, string> = {
   applied: 'تم التقديم',
   dry_run: 'تجربة ناجحة (بدون إرسال)',
-  manual_required: 'تحتاج تدخل يدوي',
+  manual_required: 'تخطي سابق',
   skipped: 'تم التخطي',
   failed: 'فشل',
 };
