@@ -10,6 +10,9 @@ import {
   View,
 } from 'react-native';
 import { zodResolver } from '@hookform/resolvers/zod';
+import {useRouter} from 'expo-router';
+import {pickResume,removeResume,resumeSize} from '@/lib/resume';
+import {searchTitles} from '@/lib/automation';
 import { Controller, useForm } from 'react-hook-form';
 import { useTranslation } from 'react-i18next';
 import { normalizeLinkedInProfileUrl, testAiAgentConnection } from '@/lib/formAgentClient';
@@ -17,6 +20,16 @@ import { useRunContext } from '@/lib/RunContext';
 import { settingsSchema, type AppSettings } from '@/lib/settingsStore';
 
 export default function SettingsScreen() {
+  const router=useRouter();
+  const [bytes,setBytes]=useState(0);
+  const [picking,setPicking]=useState(false);
+  useEffect(()=>{void resumeSize().then(setBytes).catch(()=>setBytes(0));},[]);
+  const changePdf=async(remove=false)=>{
+    setPicking(true);
+    try{if(remove) await removeResume();else await pickResume();setBytes(await resumeSize());}
+    catch{Alert.alert('تعذر تعديل السيرة','تأكد أن الملف PDF متاح على الجهاز وحجمه حتى ٣ ميغابايت.');}
+    finally{setPicking(false);}
+  };
   const { t } = useTranslation();
   const { settings, updateSettings, phase } = useRunContext();
   const busy = phase === 'processing' || phase === 'searching' || phase === 'waiting_delay';
@@ -40,6 +53,7 @@ export default function SettingsScreen() {
     handleSubmit,
     reset,
     getValues,
+    watch,
     formState: { errors, isSubmitting },
   } = useForm<AppSettings>({
     resolver: zodResolver(settingsSchema),
@@ -71,6 +85,11 @@ export default function SettingsScreen() {
         Alert.alert('راجع الراتب الحالي', 'أدخل قيمة رقمية بالريال أو اترك الحقل فارغًا.');
         return;
       }
+      const titles=searchTitles(data.jobTitle);
+      if(!titles.length) return Alert.alert('أدخل مسمى وظيفيًا صالحًا');
+      const hosts=data.resumeHosts.toLowerCase().split(/[،,\s]+/).filter(Boolean);
+      if(hosts.some(h=>!/^(?:[a-z0-9-]+\.)+[a-z]{2,}$/.test(h))) return Alert.alert('أدخل اسم الموقع فقط','مثال jobs.lever.co بدون https أو مسار الصفحة');
+      data={...data,jobTitle:titles.join('، '),resumeHosts:[...new Set(hosts)].join(', ')};
       const profile = normalizeLinkedInProfileUrl(data.linkedinUrl);
       if (data.linkedinUrl.trim() && !profile) {
         Alert.alert('راجع رابط LinkedIn', 'انسخ رابط ملفك الشخصي الذي يحتوي على linkedin.com/in/ ثم احفظ الإعدادات.');
@@ -144,12 +163,32 @@ export default function SettingsScreen() {
       contentContainerStyle={styles.content}
       keyboardShouldPersistTaps="handled"
     >
+      <View style={styles.card}>
+        <Text style={styles.sectionTitle}>السيرة للتقديم الخارجي</Text>
+        <Text style={styles.switchDescription}>{bytes?'ملف PDF محفوظ على الجهاز · '+Math.ceil(bytes/1024)+' كيلوبايت':'اختر ملف PDF حتى ٣ ميغابايت. لن تتغير سيرتك في LinkedIn.'}</Text>
+        <Pressable style={styles.testButton} disabled={picking||busy} onPress={()=>changePdf()}>
+          <Text style={styles.testButtonText}>{picking?'جارٍ التحديث…':bytes?'استبدال السيرة':'اختيار ملف PDF'}</Text>
+        </Pressable>
+        {!!bytes && <Pressable disabled={picking||busy} onPress={()=>Alert.alert('حذف النسخة المحلية؟','لن تتغير السيرة في LinkedIn.',[{text:'إلغاء'},{text:'حذف',style:'destructive',onPress:()=>changePdf(true)}])}><Text style={styles.errorText}>حذف الملف من سعي</Text></Pressable>}
+        <Text style={styles.label}>المواقع المسموح لها باستلام السيرة</Text>
+        <Text style={styles.switchDescription}>اكتب أسماء المواقع التي تثق بها فقط، مفصولة بفاصلة واحفظ الإعدادات. السماح يشمل جميع الشركات على نفس المضيف. اتركها فارغة لتعطيل الرفع. لا يُرفع الملف في وضع التجربة.</Text>
+        <Controller control={control} name="resumeHosts" render={({field:{value,onChange}})=>
+          <TextInput style={styles.input} value={value} onChangeText={onChange} autoCorrect={false} multiline autoCapitalize="none" placeholder="jobs.lever.co, job-boards.greenhouse.io"/>}/>
+      </View>
+      <View style={styles.card}>
+        <Pressable style={styles.testButton} onPress={()=>router.push('/answers')}><Text style={styles.testButtonText}>فتح بنك الإجابات</Text></Pressable>
+        <Text style={styles.switchDescription}>راجع الأسئلة الناقصة وإجابات Groq أو عدّلها. تُحفظ إجاباتك اليدوية حتى تحذفها.</Text>
+        <Text style={styles.label}>فحص المتطلبات قبل فتح النموذج</Text>
+        <Controller control={control} name="smartFilter" render={({field:{value,onChange}})=><Switch value={value} onValueChange={onChange}/>}/>
+        <Text style={styles.switchDescription}>يستبعد المسميات القيادية وشروط الماجستير والخبرة الأعلى من المحفوظة. عند تفعيل الوكيل قد تُرسل أول ٥٠٠ حرف من الوصف إلى Groq لتفسير المتطلبات.</Text>
+      </View>
       {/* Search Criteria */}
       <View style={styles.card}>
         <Text style={styles.sectionTitle}>معايير البحث على لنكد إن</Text>
 
         <View style={styles.field}>
-          <Text style={styles.label}>نوع الوظيفة</Text>
+          <Text style={styles.label}>المسميات الوظيفية</Text>
+          <Text style={styles.switchDescription}>افصل المسميات بفاصلة. يمر البحث عليها بالترتيب حتى يكتمل الحد اليومي المشترك.</Text>
           <Controller
             control={control}
             name="jobTitle"
@@ -158,7 +197,7 @@ export default function SettingsScreen() {
                 style={styles.input}
                 value={value}
                 onChangeText={onChange}
-                placeholder="مثال: أخصائي موارد بشرية أو HR Assistant"
+                multiline placeholder="أخصائي موارد بشرية، HR Assistant، HR Coordinator"
                 textAlign="right"
               />
             )}
@@ -426,7 +465,7 @@ export default function SettingsScreen() {
                     <Pressable key={title} accessibilityRole="radio" accessibilityState={{ checked: value === code }}
                       onPress={() => onChange(code)}
                       style={[styles.testButton, { flex: 1 }, value === code && { backgroundColor: '#D1FAE5', borderColor: '#059669' }]}>
-                      <Text style={styles.testButtonText}>{title}</Text>
+                      <Text style={[styles.testButtonText, value === code && { color: '#065F46' }]}>{title}</Text>
                     </Pressable>
                   ))}
                 </View>
@@ -524,7 +563,9 @@ export default function SettingsScreen() {
 
         <View style={styles.field}>
           <Text style={styles.label}>رابط حساب لنكد إن (LinkedIn URL)</Text>
-          <Text style={styles.switchDescription}>انسخ رابط ملفك الشخصي من LinkedIn واحفظ الإعدادات. بدون الرابط يتعذر إكمال النماذج التي تشترطه.</Text>
+          {!normalizeLinkedInProfileUrl(watch('linkedinUrl')) && (
+            <Text style={styles.errorText}>سيتم تخطي أي وظيفة تشترط رابط حسابك. انسخ رابط ملفك من LinkedIn واحفظه قبل بدء الدفعة.</Text>
+          )}
           <Controller
             control={control}
             name="linkedinUrl"

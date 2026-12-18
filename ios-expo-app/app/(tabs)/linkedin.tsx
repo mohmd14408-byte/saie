@@ -477,7 +477,7 @@ export default function LinkedInScreen() {
           }}
           onMessage={(event) => {
             if (event.nativeEvent?.data) {
-              handleWebViewMessage(event.nativeEvent.data);
+              handleWebViewMessage(event.nativeEvent.data,event.nativeEvent.url);
             }
           }}
           onShouldStartLoadWithRequest={(request) => {

@@ -20,7 +20,11 @@ import {
 } from '@/db/client';
 import type { ApplicationRow } from '@/db/schema';
 import { debugLog } from '@/lib/debugLog';
-import { answerFormQuestionsWithAgent, normalizeLinkedInProfileUrl } from '@/lib/formAgentClient';
+import { answerWithBank } from './answerBank';
+import { assessJob, searchTitles } from './automation';
+import { resumeForSite } from './resume';
+import { writeBank, clearLearnedAnswers, type BankRow } from '@/db/client';
+import { normalizeLinkedInProfileUrl } from '@/lib/formAgentClient';
 import {
   buildAutoFillExternalCareerScript,
   buildConfirmSubmittedScript,
@@ -111,7 +115,7 @@ interface RunContextValue {
   countdownSeconds: number;
   isFillingManualForm: boolean;
   registerWebViewDriver: (driver: WebViewDriver | null) => void;
-  handleWebViewMessage: (rawData: string) => void;
+  handleWebViewMessage: (rawData: string, nativeUrl?:string) => void;
   handleWebViewLoadEnd: (url: string, navigationOnly?: boolean) => void;
   handleContentProcessTerminated: () => void;
   startBatch: () => Promise<void>;
@@ -225,6 +229,12 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
 
   const updateSettings = useCallback(async (next: AppSettings) => {
     await saveSettings(next);
+    const profileKeys: (keyof AppSettings)[] = ['firstName','lastName','city','yearsOfExperience',
+      'expectedSalarySar','currentMonthlySalarySar','ageYears','recruitmentYears','workforcePlanningExperience',
+      'noticePeriod','nationality','englishLevel','phone','email','linkedinUrl','githubUrl','extraNotes','willingToRelocate'];
+    if (profileKeys.some(key=>next[key]!==settingsRef.current[key])) {
+      try { clearLearnedAnswers(); } catch { debugLog('bank','cache invalidation failed'); }
+    }
     settingsRef.current = next;
     setSettings(next);
     setBatchTarget(next.dailyLimit);
@@ -322,11 +332,41 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
     pendingMsgResolverRef.current?.(terminatedJob(currentUrl));
   }, []);
 
-  const handleWebViewMessage = useCallback((rawData: string) => {
+  const candidates = useRef(new Map<string,BankRow>());
+  const accepted = useRef(new Map<string,BankRow>());
+  const filterAsked = useRef(false);
+  const resumeRequests = useRef(new Map<string,number>());
+  const handleWebViewMessage = useCallback((rawData: string, nativeUrl?:string) => {
     try {
       const msg = JSON.parse(rawData) as ScriptBridgeMessage;
 
       if ('runId' in msg && msg.runId && msg.runId !== activeRunIdRef.current) return;
+      if (msg.type==='SCREEN_JOB' || msg.type==='RESUME_REQUEST') {
+        if (!msg.runId || msg.runId!==activeRunIdRef.current || !nativeUrl || typeof msg.href!=='string' ||
+          abortFlagRef.current || !/^[a-z0-9_]{1,70}$/i.test(msg.token)) return;
+        // WKWebView reports the original frame URL after history.pushState.
+        // Require the same origin here and the exact live page again at delivery.
+        if (new URL(nativeUrl).origin!==new URL(msg.href).origin || !/^https?:/.test(nativeUrl)) return;
+        const snapshot=settingsRef.current;
+        const send=(value:string)=>{
+          if (abortFlagRef.current || activeRunIdRef.current!==msg.runId) return;
+          driverRef.current?.inject(`if(location.href===${JSON.stringify(msg.href)} && window.__SAI_RUN__===${JSON.stringify(msg.runId)}) window.__saiReply?.(${JSON.stringify(msg.token)},${JSON.stringify(value)});true;`);
+        };
+        if(msg.type==='SCREEN_JOB'){
+          if(!isTrustedLinkedInUrl(nativeUrl)||externalPageRef.current||filterAsked.current) return;
+          filterAsked.current=true;
+          setStatusMessage('فحص متطلبات الوظيفة قبل فتح الاستمارة…');
+          void assessJob(msg.title.slice(0,160),msg.description.slice(0,500),snapshot).then(send).catch(()=>send(''));
+        } else {
+          if(!externalPageRef.current || !msg.runId.startsWith('ext_') || isTrustedLinkedInUrl(nativeUrl) ||
+              !snapshot.includeExternalJobs || snapshot.dryRunMode || submitClickedRef.current) return;
+          const count=resumeRequests.current.get(nativeUrl)||0;
+          if(count>=2) {send('');return;}
+          resumeRequests.current.set(nativeUrl,count+1);
+          void resumeForSite(nativeUrl,snapshot.resumeHosts,snapshot.dryRunMode).then(send).catch(()=>send(''));
+        }
+        return;
+      }
       if (msg && msg.type === 'CAPTCHA_DETECTED') {
         const external = externalPageRef.current !== null;
         const reason = external ? 'طلب موقع الشركة تحقق CAPTCHA' : 'تحقق أمني في لنكد إن';
@@ -356,6 +396,10 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
       if (msg.type === 'SCRIPT_HEARTBEAT') return;
 
       if (msg.type === 'SCRIPT_DEBUG') {
+        if(msg.step==='field.accepted' && msg.runId && msg.runId===activeRunIdRef.current) {
+          const row=candidates.current.get((msg.data as {id:string})?.id);
+          if(row) accepted.current.set(row.key,row);
+        }
         progressRef.current?.(msg.step, msg.data);
         if (msg.step === 'submit.click') submitClickedRef.current = true;
         if (msg.step === 'external.click' && msg.data && typeof msg.data === 'object') {
@@ -447,12 +491,15 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         }
         const wait = { started: Date.now(), ended: undefined as number | undefined };
         if (requestRun) agentWaitRef.current = wait;
-        answerFormQuestionsWithAgent({
+        candidates.current.clear();
+        answerWithBank({
           jobTitle: msg.jobTitle,
           company: msg.company,
           pageContext: msg.pageContext,
           fields: remaining,
           settings: settingsRef.current,
+        }, (row,id)=>{
+          if(requestRun && requestRun===activeRunIdRef.current && agentWaitRef.current===wait) candidates.current.set(id,row);
         })
           .then((result) => {
             if (!requestRun && manualRequest.current !== manualVersion) return;
@@ -604,6 +651,10 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
           resolve({ type: 'JOB_FAILED', reason: 'شاشة لنكد إن غير جاهزة' });
           return;
         }
+        candidates.current.clear();
+        accepted.current.clear();
+        filterAsked.current=false;
+        resumeRequests.current.clear();
         activeRunIdRef.current = runId;
         submitClickedRef.current = false;
         externalApplyClickedRef.current = null;
@@ -618,6 +669,11 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         const finish = (msg: ScriptBridgeMessage) => {
           if (finished) return;
           finished = true;
+          if (runId && (msg.type==='JOB_APPLIED'||msg.type==='JOB_DRY_RUN_OK')) {
+            for(const row of accepted.current.values()) {
+              try { writeBank(row); } catch { debugLog('bank','write failed'); }
+            }
+          }
           if (runId && (msg.type === 'JOB_FAILED' || msg.type === 'JOB_MANUAL_REQUIRED') &&
               msg.errorCode !== PROCESS_TERMINATED) {
             try { driver.inject('window.__SAI_ABORT__ = true; true;'); } catch {}
@@ -847,6 +903,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         aiFormAgentEnabled: currentSettings.aiFormAgentEnabled,
         includeExternalJobs: currentSettings.includeExternalJobs,
         excludedKeywords,
+        smartFilter: currentSettings.smartFilter,
         knownTitle: job.title,
         knownCompany: job.company,
       });
@@ -967,256 +1024,260 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
           : 'الوكيل الذكي: جاري فتح نتائج لنكد إن والبدء في التقديم الآلي...'
       );
 
-      const searchUrl = buildLinkedInEasyApplySearchUrl(
-        activeSettings.jobTitle,
-        activeSettings.city,
-        !activeSettings.includeExternalJobs
-      );
-      // Search is read-only. Retry it once if iOS kills the process during navigation or extraction.
-      let extractResult: ScriptBridgeMessage = terminatedJob('');
-      for (let attempt = 0; attempt < 2; attempt++) {
-        if (recoveryRef.current) await recoveryRef.current;
-        if (abortFlagRef.current) return;
-        const version = processVersionRef.current;
-        const searchReady = await waitForNavigation(searchUrl);
-        if (!searchReady && !abortFlagRef.current && version === processVersionRef.current) {
-          extractResult = { type: 'JOB_FAILED', reason: 'انتهت مهلة تحميل نتائج البحث' };
-          continue;
-        }
-        if (abortFlagRef.current) return;
-        if (version !== processVersionRef.current) continue;
-        extractResult = await runInjectedScript(
-          buildExtractJobsScript(activeSettings.city, !activeSettings.includeExternalJobs),
-          35000
+      const seenJobs=new Set<string>();
+      const titles=searchTitles(activeSettings.jobTitle);
+      for(const title of titles) {
+        if(abortFlagRef.current || batchAppliedOrDry>=remaining) break;
+        setPhase('searching');
+        setCurrentJobTitle(null);
+        setStatusMessage('البحث عن '+title+' • '+(titles.indexOf(title)+1)+' من '+titles.length);
+        const searchUrl = buildLinkedInEasyApplySearchUrl(
+          title,
+          activeSettings.city,
+          !activeSettings.includeExternalJobs
         );
-        if (abortFlagRef.current) return;
-        if (extractResult.type !== 'JOB_FAILED' || extractResult.errorCode !== PROCESS_TERMINATED) break;
-      }
-
-      if (extractResult.type === 'SECURITY_STOP') {
-        setPhase('stopped_security');
-        setStatusMessage(extractResult.reason);
-        await sendLocalNotification(
-          'توقف فوري — تحقق أمني في لنكد إن',
-          extractResult.reason
-        );
-        return;
-      }
-
-      if (
-        extractResult.type !== 'JOBS_EXTRACTED' ||
-        extractResult.jobs.length === 0
-      ) {
-        setPhase('completed');
-        const msg =
-          extractResult.type === 'JOB_FAILED' ? extractResult.reason :
-          extractResult.type === 'JOBS_EXTRACTED' && extractResult.debugNote
-            ? extractResult.debugNote
-            : 'لم يتم العثور على وظائف مطابقة لإعداداتك حالياً.';
-        setStatusMessage(msg);
-        await sendLocalNotification('انتهت جولة سعي', msg);
-        return;
-      }
-
-      setStatusMessage(
-        `تم رصد ${extractResult.jobs.length} وظيفة — جاري الفحص والتقديم...`
-      );
-
-      const excludedList = parseExcludedKeywords(
-        activeSettings.excludedKeywordsText
-      );
-
-      for (let idx = 0; idx < extractResult.jobs.length; idx++) {
-        const job = extractResult.jobs[idx];
-        if (abortFlagRef.current) break;
-        if (batchAppliedOrDry >= remaining) break;
-
-        if (job.alreadyApplied) {
-          continue;
-        }
-
-        const alreadyRecorded = await hasRecordedJobForMode(
-          job.jobExternalId,
-          activeSettings.dryRunMode
-        );
-        if (alreadyRecorded) {
-          continue;
-        }
-
-        if (!activeSettings.dryRunMode && job.company !== 'شركة على لنكد إن') {
-          const companyInCooldown = await hasAppliedToCompanyWithinDays(
-            normalizeCompanyName(job.company),
-            30
+        // Search is read-only. Retry it once if iOS kills the process during navigation or extraction.
+        let extractResult: ScriptBridgeMessage = terminatedJob('');
+        for (let attempt = 0; attempt < 2; attempt++) {
+          if (recoveryRef.current) await recoveryRef.current;
+          if (abortFlagRef.current) return;
+          const version = processVersionRef.current;
+          const searchReady = await waitForNavigation(searchUrl);
+          if (!searchReady && !abortFlagRef.current && version === processVersionRef.current) {
+            extractResult = { type: 'JOB_FAILED', reason: 'انتهت مهلة تحميل نتائج البحث' };
+            continue;
+          }
+          if (abortFlagRef.current) return;
+          if (version !== processVersionRef.current) continue;
+          extractResult = await runInjectedScript(
+            buildExtractJobsScript(activeSettings.city, !activeSettings.includeExternalJobs),
+            35000
           );
-          if (companyInCooldown) {
+          if (abortFlagRef.current) return;
+          if (extractResult.type !== 'JOB_FAILED' || extractResult.errorCode !== PROCESS_TERMINATED) break;
+        }
+
+        if (extractResult.type === 'SECURITY_STOP') {
+          setPhase('stopped_security');
+          setStatusMessage(extractResult.reason);
+          await sendLocalNotification(
+            'توقف فوري — تحقق أمني في لنكد إن',
+            extractResult.reason
+          );
+          return;
+        }
+
+        if (
+          extractResult.type !== 'JOBS_EXTRACTED' ||
+          extractResult.jobs.length === 0
+        ) {
+          debugLog('search','empty or failed',{title,reason:'reason' in extractResult?extractResult.reason:'empty'});
+          continue;
+        }
+
+        setStatusMessage(
+          `تم رصد ${extractResult.jobs.length} وظيفة — جاري الفحص والتقديم...`
+        );
+
+        const excludedList = parseExcludedKeywords(
+          activeSettings.excludedKeywordsText
+        );
+
+        for (let idx = 0; idx < extractResult.jobs.length; idx++) {
+          const job = extractResult.jobs[idx];
+          if (abortFlagRef.current) break;
+          if (batchAppliedOrDry >= remaining) break;
+
+          const identity=job.jobUrl?.match(/(?:jobs\/view\/(?:[^/?#]*-)?|currentJobId=)(\d+)/)?.[1] || job.jobExternalId || job.jobUrl;
+          if(!identity || seenJobs.has(identity)) continue;
+          seenJobs.add(identity);
+          if (job.alreadyApplied) {
+            continue;
+          }
+
+          const alreadyRecorded = await hasRecordedJobForMode(
+            job.jobExternalId,
+            activeSettings.dryRunMode
+          );
+          if (alreadyRecorded) {
+            continue;
+          }
+
+          if (!activeSettings.dryRunMode && job.company !== 'شركة على لنكد إن') {
+            const companyInCooldown = await hasAppliedToCompanyWithinDays(
+              normalizeCompanyName(job.company),
+              30
+            );
+            if (companyInCooldown) {
+              batchSkipped += 1;
+              await upsertApplicationRecord({
+                ...job,
+                status: 'skipped',
+                reason: 'تم التقديم على نفس الشركة خلال آخر 30 يوماً',
+                isDryRun: false,
+              });
+              await refreshData();
+              continue;
+            }
+          }
+
+          const titleLower = job.title.toLowerCase();
+          const hitKw = excludedList.find((kw) =>
+            titleLower.includes(kw.toLowerCase())
+          );
+          if (hitKw) {
             batchSkipped += 1;
             await upsertApplicationRecord({
               ...job,
               status: 'skipped',
-              reason: 'تم التقديم على نفس الشركة خلال آخر 30 يوماً',
-              isDryRun: false,
+              reason: `تم التخطي لوجود كلمة مستبعدة في المسمى: «${hitKw}»`,
+              isDryRun: activeSettings.dryRunMode,
             });
             await refreshData();
             continue;
           }
-        }
 
-        const titleLower = job.title.toLowerCase();
-        const hitKw = excludedList.find((kw) =>
-          titleLower.includes(kw.toLowerCase())
-        );
-        if (hitKw) {
-          batchSkipped += 1;
-          await upsertApplicationRecord({
-            ...job,
-            status: 'skipped',
-            reason: `تم التخطي لوجود كلمة مستبعدة في المسمى: «${hitKw}»`,
-            isDryRun: activeSettings.dryRunMode,
-          });
-          await refreshData();
-          continue;
-        }
-
-        if (needsHumanDelayBeforeNext) {
-          const delaySec = pickRandomDelaySeconds(45, 120);
-          setStatusMessage(
-            `انتظار عشوائي قبل الوظيفة التالية (${batchAppliedOrDry}/${remaining})`
-          );
-          await waitRandomDelay(delaySec);
-          if (abortFlagRef.current) break;
-        }
-
-        recordJob: {
-          const outcome = await processJobItem(job, activeSettings).catch(
-            (err): ScriptBridgeMessage => ({ type: 'JOB_FAILED', reason: String(err) })
-          );
-          if (abortFlagRef.current && outcome.type !== 'JOB_APPLIED') break;
-
-          const finalJobId =
-            ('resolvedJobId' in outcome && outcome.resolvedJobId) ||
-            job.jobExternalId;
-          const finalJobUrl =
-            ('externalUrl' in outcome && outcome.externalUrl) ||
-            job.jobUrl ||
-            (/^\d+$/.test(finalJobId)
-              ? `https://www.linkedin.com/jobs/view/${finalJobId}/`
-              : searchUrl);
-
-          if (outcome.type === 'SECURITY_STOP') {
-            setPhase('stopped_security');
-            setStatusMessage(outcome.reason);
-            await sendLocalNotification(
-              'توقف فوري — تحقق أمني في لنكد إن',
-              outcome.reason
+          if (needsHumanDelayBeforeNext) {
+            const delaySec = pickRandomDelaySeconds(45, 120);
+            setStatusMessage(
+              `انتظار عشوائي قبل الوظيفة التالية (${batchAppliedOrDry}/${remaining})`
             );
-            return;
+            await waitRandomDelay(delaySec);
+            if (abortFlagRef.current) break;
           }
 
-          if (outcome.type === 'JOB_APPLIED') {
-            batchAppliedOrDry += 1;
-            needsHumanDelayBeforeNext = true;
-            setProcessedInBatch(batchAppliedOrDry);
-            await upsertApplicationRecord({
-              jobExternalId: finalJobId,
-              title: job.title,
-              company: job.company,
-              city: job.city,
-              jobUrl: finalJobUrl,
-              status: 'applied',
-              reason: outcome.reason,
-              isDryRun: false,
-            });
-            if (
-              batchAppliedOrDry < remaining &&
-              shouldTakeLongBreak(batchAppliedOrDry)
-            ) {
-              const breakMs = getLongBreakMs();
-              setStatusMessage(`استراحة طويلة ${Math.floor(breakMs / 60000)} دقائق`);
-              await waitRandomDelay(Math.floor(breakMs / 1000));
-              if (abortFlagRef.current) break;
-              setStatusMessage('استئناف الدفعة...');
+          recordJob: {
+            const outcome = await processJobItem(job, activeSettings).catch(
+              (err): ScriptBridgeMessage => ({ type: 'JOB_FAILED', reason: String(err) })
+            );
+            if (abortFlagRef.current && outcome.type !== 'JOB_APPLIED') break;
+
+            const finalJobId =
+              ('resolvedJobId' in outcome && outcome.resolvedJobId) ||
+              job.jobExternalId;
+            const finalJobUrl =
+              ('externalUrl' in outcome && outcome.externalUrl) ||
+              job.jobUrl ||
+              (/^\d+$/.test(finalJobId)
+                ? `https://www.linkedin.com/jobs/view/${finalJobId}/`
+                : searchUrl);
+
+            if (outcome.type === 'SECURITY_STOP') {
+              setPhase('stopped_security');
+              setStatusMessage(outcome.reason);
+              await sendLocalNotification(
+                'توقف فوري — تحقق أمني في لنكد إن',
+                outcome.reason
+              );
+              return;
             }
-            break recordJob;
-          }
 
-          if (outcome.type === 'JOB_DRY_RUN_OK') {
-            batchAppliedOrDry += 1;
-            needsHumanDelayBeforeNext = true;
-            setProcessedInBatch(batchAppliedOrDry);
-            await upsertApplicationRecord({
-              jobExternalId: finalJobId,
-              title: job.title,
-              company: job.company,
-              city: job.city,
-              jobUrl: finalJobUrl,
-              status: 'dry_run',
-              reason: outcome.reason,
-              isDryRun: true,
-            });
-            if (
-              batchAppliedOrDry < remaining &&
-              shouldTakeLongBreak(batchAppliedOrDry)
-            ) {
-              const breakMs = getLongBreakMs();
-              setStatusMessage(`استراحة طويلة ${Math.floor(breakMs / 60000)} دقائق`);
-              await waitRandomDelay(Math.floor(breakMs / 1000));
-              if (abortFlagRef.current) break;
-              setStatusMessage('استئناف الدفعة...');
+            if (outcome.type === 'JOB_APPLIED') {
+              batchAppliedOrDry += 1;
+              needsHumanDelayBeforeNext = true;
+              setProcessedInBatch(batchAppliedOrDry);
+              await upsertApplicationRecord({
+                jobExternalId: finalJobId,
+                title: job.title,
+                company: job.company,
+                city: job.city,
+                jobUrl: finalJobUrl,
+                status: 'applied',
+                reason: outcome.reason,
+                isDryRun: false,
+              });
+              if (
+                batchAppliedOrDry < remaining &&
+                shouldTakeLongBreak(batchAppliedOrDry)
+              ) {
+                const breakMs = getLongBreakMs();
+                setStatusMessage(`استراحة طويلة ${Math.floor(breakMs / 60000)} دقائق`);
+                await waitRandomDelay(Math.floor(breakMs / 1000));
+                if (abortFlagRef.current) break;
+                setStatusMessage('استئناف الدفعة...');
+              }
+              break recordJob;
             }
-            break recordJob;
-          }
 
-          if (outcome.type === 'JOB_SKIPPED') {
-            // Only reached for pre-form skips (already applied / excluded keyword / aborted)
-            batchSkipped += 1;
+            if (outcome.type === 'JOB_DRY_RUN_OK') {
+              batchAppliedOrDry += 1;
+              needsHumanDelayBeforeNext = true;
+              setProcessedInBatch(batchAppliedOrDry);
+              await upsertApplicationRecord({
+                jobExternalId: finalJobId,
+                title: job.title,
+                company: job.company,
+                city: job.city,
+                jobUrl: finalJobUrl,
+                status: 'dry_run',
+                reason: outcome.reason,
+                isDryRun: true,
+              });
+              if (
+                batchAppliedOrDry < remaining &&
+                shouldTakeLongBreak(batchAppliedOrDry)
+              ) {
+                const breakMs = getLongBreakMs();
+                setStatusMessage(`استراحة طويلة ${Math.floor(breakMs / 60000)} دقائق`);
+                await waitRandomDelay(Math.floor(breakMs / 1000));
+                if (abortFlagRef.current) break;
+                setStatusMessage('استئناف الدفعة...');
+              }
+              break recordJob;
+            }
+
+            if (outcome.type === 'JOB_SKIPPED') {
+              // Only reached for pre-form skips (already applied / excluded keyword / aborted)
+              batchSkipped += 1;
+              needsHumanDelayBeforeNext = false;
+              await upsertApplicationRecord({
+                jobExternalId: finalJobId,
+                title: job.title,
+                company: job.company,
+                city: job.city,
+                jobUrl: finalJobUrl,
+                status: 'skipped',
+                reason: outcome.reason,
+                isDryRun: activeSettings.dryRunMode,
+              });
+              break recordJob;
+            }
+
+            const agentErr = lastAgentErrorRef.current;
+            const rawReason = 'reason' in outcome ? outcome.reason : 'لم تصل نتيجة للتقديم';
+            const outcomeQuestion =
+              ('questionLabel' in outcome && outcome.questionLabel) ||
+              agentErr?.questionLabel;
+            const outcomeErrCode =
+              ('errorCode' in outcome && outcome.errorCode) ||
+              (agentErr?.httpStatus ? `HTTP ${agentErr.httpStatus}` : undefined);
+
+            const fullReason =
+              agentErr?.errorNote && !rawReason.includes(agentErr.errorNote)
+                ? `${rawReason} (${agentErr.errorNote})`
+                : rawReason;
+
+            const reason = [outcomeErrCode, fullReason,
+              outcomeQuestion && !fullReason.includes(outcomeQuestion) ? outcomeQuestion : null
+            ].filter(Boolean).join(' — ');
+            const failed = outcome.type === 'JOB_FAILED';
+            if (failed) batchFailed += 1;
+            else batchSkipped += 1;
             needsHumanDelayBeforeNext = false;
+            debugLog('job', 'auto_skip', { id: finalJobId, reason });
+            setStatusMessage(reason);
             await upsertApplicationRecord({
-              jobExternalId: finalJobId,
-              title: job.title,
-              company: job.company,
-              city: job.city,
-              jobUrl: finalJobUrl,
-              status: 'skipped',
-              reason: outcome.reason,
+              jobExternalId: finalJobId, title: job.title, company: job.company, city: job.city,
+              jobUrl: finalJobUrl, status: failed ? 'failed' : 'skipped', reason,
               isDryRun: activeSettings.dryRunMode,
             });
-            break recordJob;
+            await leaveFailedJob(outcome.type === 'JOB_FAILED' && outcome.errorCode === PROCESS_TERMINATED);
           }
 
-          const agentErr = lastAgentErrorRef.current;
-          const rawReason = 'reason' in outcome ? outcome.reason : 'لم تصل نتيجة للتقديم';
-          const outcomeQuestion =
-            ('questionLabel' in outcome && outcome.questionLabel) ||
-            agentErr?.questionLabel;
-          const outcomeErrCode =
-            ('errorCode' in outcome && outcome.errorCode) ||
-            (agentErr?.httpStatus ? `HTTP ${agentErr.httpStatus}` : undefined);
-
-          const fullReason =
-            agentErr?.errorNote && !rawReason.includes(agentErr.errorNote)
-              ? `${rawReason} (${agentErr.errorNote})`
-              : rawReason;
-
-          const reason = [outcomeErrCode, fullReason,
-            outcomeQuestion && !fullReason.includes(outcomeQuestion) ? outcomeQuestion : null
-          ].filter(Boolean).join(' — ');
-          const failed = outcome.type === 'JOB_FAILED';
-          if (failed) batchFailed += 1;
-          else batchSkipped += 1;
-          needsHumanDelayBeforeNext = false;
-          debugLog('job', 'auto_skip', { id: finalJobId, reason });
-          setStatusMessage(reason);
-          await upsertApplicationRecord({
-            jobExternalId: finalJobId, title: job.title, company: job.company, city: job.city,
-            jobUrl: finalJobUrl, status: failed ? 'failed' : 'skipped', reason,
-            isDryRun: activeSettings.dryRunMode,
-          });
-          await leaveFailedJob(outcome.type === 'JOB_FAILED' && outcome.errorCode === PROCESS_TERMINATED);
+          await refreshData();
         }
 
-        await refreshData();
-      }
-
+      } // next search title
       if (!abortFlagRef.current) {
         setPhase('completed');
         const modeLabel = activeSettings.dryRunMode ? 'التجربة' : 'التقديم';

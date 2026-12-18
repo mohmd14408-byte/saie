@@ -35,6 +35,7 @@ export interface FormAgentResult {
   httpStatus?: number;
   failedQuestionLabels?: string[];
   remoteFailed?: boolean;
+  learnedIds?: string[];
 }
 
 const DEFAULT_AGENT_ENDPOINT =
@@ -102,7 +103,7 @@ function skipped(field: FormQuestionField, skipReason: string): FormQuestionAnsw
   return { id: field.id, canAnswer: false, value: '', skipReason };
 }
 
-function validateAnswer(field: FormQuestionField, raw: unknown): FormQuestionAnswer {
+export function validateAnswer(field: FormQuestionField, raw: unknown): FormQuestionAnswer {
   if (!raw || typeof raw !== 'object') return skipped(field, 'لم تصل إجابة لهذا الحقل');
   const a = raw as Record<string, unknown>;
   if (a.canAnswer !== true) {
@@ -383,9 +384,12 @@ function resolveScreening(field: FormQuestionField, settings: AppSettings, label
     return /^\d+$/.test(age) && Number(age) > 0 && Number(age) <= 120 ? answer(age) : missing('العمر بالسنوات');
   }
   if (/(?:current|present).*(?:salary|pay|compensation)|(?:salary|compensation).*current|راتب.*حالي/.test(q)) {
+    const salary = normalizeNumber(settings.currentMonthlySalarySar || '');
+    const plainSalary = /^(?:(?:what is |what's )?(?:your )?(?:current|present) salary(?: in sar)?|(?:ما (?:هو )?)?(?:الراتب الحالي|راتبك الحالي)(?: بالريال)?)$/.test(q);
+    // An explicitly saved zero is invariant across pay periods. Empty is unknown.
+    if (plainSalary && /^0+(?:\.0+)?$/.test(salary)) return answer('0');
     if (/annual|yearly|hourly|weekly|expected|desired|usd|eur|aed|سنوي|متوقع|دولار/.test(q) ||
         !/monthly|per month|شهري/.test(q)) return skipped(field, 'تحقق من عملة وفترة الراتب الحالي المطلوب');
-    const salary = normalizeNumber(settings.currentMonthlySalarySar || '');
     return salary && !salary.startsWith('-') ? answer(salary) : missing('الراتب الشهري الحالي');
   }
   if (/workforce planning|تخطيط القوي العاملة/.test(q)) {
@@ -958,6 +962,13 @@ function groqScreeningFacts(fields: FormQuestionField[], settings: AppSettings) 
  * 1. Instant local profile resolution for known factual fields
  * 2. Optional direct Groq requests, followed by the Gemini server if needed.
  */
+function isJoiningQuestion(field: FormQuestionField): boolean {
+  const label = normalizeArabicText(field.label);
+  return (field.kind === 'textarea' || field.kind === 'text') &&
+    !/salary|pay|previous|leave|leaving|current employer|راتب|مغادر|ترك العمل/.test(label) &&
+    /motivat(?:es?|ed|ion).*?(?:join|apply|applying|working here)|why (?:do you |would you )?(?:like to |want to )?(?:join|apply|work here)|why are you interested in (?:this|our)|لماذا (?:ترغب|تود) (?:في |ب)?(?:الانضمام|العمل|التقديم)|يحفزك (?:علي|ل) ?(?:الانضمام|التقديم)/.test(label);
+}
+
 export async function answerFormQuestionsWithAgent(params: {
   jobTitle: string;
   company: string;
@@ -1019,9 +1030,14 @@ export async function answerFormQuestionsWithAgent(params: {
         userAnswers: { ...payload.userAnswers, ...groqScreeningFacts(remainingForAi, settings) },
       });
       const { answers, model } = await requestGroq(key, groqPayload, remainingForAi);
-      for (const answer of answers) resolvedMap.set(answer.id, answer);
+      for (const answer of answers) {
+        const field = remainingForAi.find(f => f.id === answer.id);
+        const fallback = !answer.canAnswer && field && isJoiningQuestion(field)
+          ? resolveOfflineCvFallback(field, jobTitle, company) : null;
+        resolvedMap.set(answer.id, fallback && field ? validateAnswer(field, fallback) : answer);
+      }
       debugLog('agent', 'Groq OK', { model, ms: Date.now() - startedAt });
-      return { source: 'groq', answers: fields.map((field) => resolvedMap.get(field.id)!) };
+      return { source: 'groq', learnedIds: answers.filter(a=>a.canAnswer).map(a=>a.id), answers: fields.map((field) => resolvedMap.get(field.id)!) };
     } catch {
       debugLog('agent', 'Groq unavailable, using Gemini');
     }
@@ -1284,15 +1300,13 @@ export function resolveOfflineCvFallback(
       ? jobTitle.trim()
       : 'this role';
 
-  // Motivation / Why join [company] / Why interested
-  if (
-    /motivat|why\s+(?:do you\s+)?(?:want\s+to\s+)?join|why\s+are\s+you\s+interested|why\s+this\s+(?:company|role|position)|لماذا\s+ترغب|ما\s+الذي\s+يحفزك|لماذا\s+اخترت|سبب\s+اهتمامك/.test(
-      lbl
-    )
-  ) {
+  // Only an open question about joining, never a claim about past work.
+  if (isJoiningQuestion(field)) {
+    const target = cleanCompany && cleanCompany.length <= 55 && !/[\n/@]|[.]com|[.]org/i.test(cleanCompany)
+      ? cleanCompany : (isArabic ? 'فريقكم' : 'your team');
     const text = isArabic
-      ? `أتطلع للانضمام${cleanCompany ? ` إلى ${cleanCompany}` : ''} للمساهمة بخبرتي في عمليات الموارد البشرية والتوظيف وتهيئة الموظفين الجدد، وتطوير مسيرتي المهنية في بيئة عمل احترافية وديناميكية في الرياض.`
-      : `I am motivated to join${cleanCompany ? ` ${cleanCompany}` : ' your team'} to contribute my background in HR operations, recruitment, and onboarding while growing professionally in a dynamic organization in Riyadh. My Bachelor's degree in Human Resources and hands-on HR experience align strongly with the team's people-focused goals.`;
+      ? `أرغب في الانضمام إلى ${target} لتوظيف دراستي للموارد البشرية وخبرتي في مساندة الموظفين لتسهيل إجراءاتهم وتحسين تجربتهم من أول يوم عمل.`
+      : `I want to join ${target} to use my Human Resources degree and experience supporting employees to make onboarding clearer and help new hires get the information they need from day one.`;
     return { id: field.id, canAnswer: true, value: text };
   }
 

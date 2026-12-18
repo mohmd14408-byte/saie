@@ -36,6 +36,10 @@ export function todayDateString(): string {
 export function initializeDatabase(): void {
   try {
     sqlite.execSync(`
+      CREATE TABLE IF NOT EXISTS answer_bank (
+        key TEXT PRIMARY KEY, question TEXT NOT NULL, kind TEXT NOT NULL, choices TEXT NOT NULL,
+        answer TEXT NOT NULL, source TEXT NOT NULL, context TEXT NOT NULL, updated INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS applications (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         job_external_id TEXT NOT NULL,
@@ -210,3 +214,28 @@ export async function getTodaySummaryStats(): Promise<DailySummaryStats> {
     totalProcessedToday: rows.length,
   };
 }
+
+export interface BankRow {
+  key:string;
+  question:string;
+  kind:string;
+  choices:string;
+  answer:string;
+  source:'pending'|'user'|'groq';
+  context:string;
+}
+export function bankRows():BankRow[] {
+  return sqlite.getAllSync<BankRow>("SELECT * FROM answer_bank ORDER BY (source='pending') DESC, updated DESC");
+}
+export function bankLookup(key:string) {
+  return sqlite.getFirstSync<BankRow>('SELECT * FROM answer_bank WHERE key=?',key);
+}
+export function writeBank(row:BankRow) {
+  sqlite.runSync(`INSERT INTO answer_bank(key,question,kind,choices,answer,source,context,updated)
+    VALUES (?,?,?,?,?,?,?,?)
+    ON CONFLICT(key) DO UPDATE SET answer=excluded.answer, source=excluded.source, updated=excluded.updated
+    WHERE excluded.source='user' OR (answer_bank.source!='user' AND excluded.source='groq')`,
+    row.key,row.question,row.kind,row.choices,row.answer,row.source,row.context,Date.now());
+}
+export function forgetAnswer(key:string) { sqlite.runSync('DELETE FROM answer_bank WHERE key=?',key); }
+export function clearLearnedAnswers() { sqlite.runSync("DELETE FROM answer_bank WHERE source='groq'"); }

@@ -49,3 +49,27 @@ it('checks recruitment minimums and refuses to convert general experience into r
   expect(ask('How many years of recruitment experience do you have?')?.canAnswer).toBe(false);
   expect(ask('How many years of recruitment experience do you have?', {recruitmentYears:'1'})?.value).toBe('1');
 });
+
+it('uses the HR answer only for an unanswered joining question after Groq', async () => {
+  const original = global.fetch;
+  const fields = ['What motivates you to join Tamara?', 'What motivates you to leave your current employer?'].map((label,i) => ({id:String(i),kind:'textarea' as const,label,required:true}));
+  const answers = fields.map(({id}) => ({id,canAnswer:false,value:'',skipReason:'No statement'}));
+  global.fetch = jest.fn(async () => ({
+    ok:true, status:200,
+    json:async () => ({choices:[{message:{content:JSON.stringify({answers})}}]}),
+  })) as unknown as typeof fetch;
+  try {
+    const result = await answerFormQuestionsWithAgent({fields,jobTitle:'HR',company:'Tamara',settings:{...DEFAULT_SETTINGS,groqApiKey:'mock'}});
+    expect(result.source).toBe('groq');
+    expect(result.answers[0].value).toContain('Human Resources degree');
+    expect(result.answers[1].canAnswer).toBe(false);
+  } finally { global.fetch = original; }
+});
+
+it('accepts explicit zero for plain current salary without guessing pay periods', () => {
+  const q = 'What is your current Salary?*';
+  expect(ask(q,{currentMonthlySalarySar:'٠'})?.value).toBe('0');
+  expect(ask(q,{currentMonthlySalarySar:''})?.canAnswer).toBe(false);
+  expect(ask(q,{currentMonthlySalarySar:'6000'})?.canAnswer).toBe(false);
+  expect(ask('Current salary and expected salary?',{currentMonthlySalarySar:'0'})?.canAnswer).toBe(false);
+});

@@ -28,6 +28,8 @@ export interface DiscoveredJob {
 }
 
 export type ScriptBridgeMessage =
+  | {type:'RESUME_REQUEST';runId:string;href:string;token:string}
+  | {type:'SCREEN_JOB';runId:string;href:string;token:string;title:string;description:string}
   | { type: 'SCRIPT_PROGRESS'; message: string; runId?: string }
   | { type: 'SCRIPT_DEBUG'; step: string; data?: unknown; runId?: string }
   | { type: 'SCRIPT_HEARTBEAT'; runId?: string }
@@ -170,6 +172,27 @@ const SHARED_FORM_DOM_HELPERS = `
     } catch (e) {}
   }
 
+
+  function askApp(payload) {
+    return new Promise(function(resolve){
+      var token='sai_'+Date.now()+'_'+Math.random().toString(36).slice(2);
+      function reply(id,data) {
+        if(id!==token) return;
+        clearTimeout(timer);
+        if(window.__saiReply===reply) delete window.__saiReply;
+        resolve(scriptExpired() ? '' : data);
+      }
+      var timer=setTimeout(function(){reply(token,'');},8000);
+      window.__saiReply=reply;
+      post(Object.assign(payload,{token:token,href:location.href}));
+    });
+  }
+  function ignoreControl(el) {
+    if (!el || el.closest('[inert],[hidden]') || (el.tabIndex===-1 && el.closest('[aria-hidden="true"]'))) return true;
+    var labels=Array.from(el.labels||[]).map(function(l){return l.textContent;});
+    return /honeypot|hp_field|bot[-_]?trap|do[-_ ]?not[-_ ]?fill/i.test(
+      [el.name,el.id,el.getAttribute('aria-label'),el.placeholder].concat(labels).join(' '));
+  }
   var externalPage;
   function scriptExpired() {
     return window.__SAI_ABORT__ || (typeof RUN_ID !== 'undefined' && window.__SAI_RUN__ !== RUN_ID) ||
@@ -1266,7 +1289,7 @@ const SHARED_FORM_DOM_HELPERS = `
 
     for (var i = 0; i < elements.length; i++) {
       var el = elements[i];
-      if (seen.has(el)) continue;
+      if (ignoreControl(el) || seen.has(el)) continue;
       if (!isVisible(el) || el.disabled || el.readOnly || el.getAttribute('aria-disabled') === 'true') continue;
 
       var role = el.getAttribute('role') || '';
@@ -1276,6 +1299,7 @@ const SHARED_FORM_DOM_HELPERS = `
         var parentCombo = el.parentElement && el.parentElement.closest('[role="combobox"]');
         if (parentCombo && profileKind(labelForControl(scope, parentCombo))) fieldLabel = labelForControl(scope, parentCombo);
       }
+      if (/honeypot|hp_field|bot[-_]?trap|do[-_ ]?not[-_ ]?fill/i.test(fieldLabel)) continue;
       var profile = profileKind(fieldLabel);
       var notice = /notice period|(?:مدة|فترة) ال[اإ]شعار/i.test(fieldLabel);
       var retryLocation = false;
@@ -1482,9 +1506,11 @@ const SHARED_FORM_DOM_HELPERS = `
     var groups = deepAll('fieldset, [role="radiogroup"]', scope);
     for (var k = 0; k < groups.length; k++) {
       var grp = groups[k];
-      if (!isVisible(grp)) continue;
+      if (ignoreControl(grp) || !isVisible(grp)) continue;
       var radios = Array.prototype.slice.call(grp.querySelectorAll('input[type="radio"]'));
       var ariaRadios = radios.length === 0 ? Array.prototype.slice.call(grp.querySelectorAll('[role="radio"]')) : [];
+      radios=radios.filter(function(r){return !ignoreControl(r);});
+      ariaRadios=ariaRadios.filter(function(r){return !ignoreControl(r);});
       if (radios.length === 0 && ariaRadios.length === 0) continue;
       radios.forEach(function(r) { coveredRadios.add(r); });
       ariaRadios.forEach(function(r) { coveredAriaRadios.add(r); });
@@ -1528,7 +1554,7 @@ const SHARED_FORM_DOM_HELPERS = `
     var unnamedWrapList = [];
     for (var lr = 0; lr < allRadios.length; lr++) {
       var rEl = allRadios[lr];
-      if (coveredRadios.has(rEl) || rEl.disabled) continue;
+      if (ignoreControl(rEl) || coveredRadios.has(rEl) || rEl.disabled) continue;
       var rAssoc = getAssociatedRadioLabel(rEl, scope);
       var rVisWrap = rEl.closest && rEl.closest('label, [data-test-text-selectable-option], .fb-text-selectable__option, div');
       if (!isVisible(rEl) && !isVisible(rAssoc) && !isVisible(rEl.parentElement) && !isVisible(rVisWrap)) continue;
@@ -1591,7 +1617,7 @@ const SHARED_FORM_DOM_HELPERS = `
     }
 
     // 2B-2. Standalone [role="radio"] circles NOT inside [role="radiogroup"]
-    var allAriaRadios = deepAll('[role="radio"]', scope).filter(function(ar) { return !coveredAriaRadios.has(ar) && isVisible(ar); });
+    var allAriaRadios = deepAll('[role="radio"]', scope).filter(function(ar) { return !ignoreControl(ar) && !coveredAriaRadios.has(ar) && isVisible(ar); });
     var looseAriaWraps = [];
     var looseAriaGroups = [];
     for (var la = 0; la < allAriaRadios.length; la++) {
@@ -1636,7 +1662,7 @@ const SHARED_FORM_DOM_HELPERS = `
       var tWrap = toggleContainers[tc];
       if (!isVisible(tWrap) || tWrap.querySelector('input[type="radio"]')) continue;
       var directBtns = Array.prototype.slice.call(tWrap.children).filter(function(ch) {
-        return (ch.tagName === 'BUTTON' || ch.getAttribute('role') === 'button') && isVisible(ch) && !seenToggleBtns.has(ch);
+        return (ch.tagName === 'BUTTON' || ch.getAttribute('role') === 'button') && !ignoreControl(ch) && isVisible(ch) && !seenToggleBtns.has(ch);
       });
       if (directBtns.length !== 2) continue;
       var bTexts = directBtns.map(function(b) { return cleanLabel(b.innerText || b.textContent || ''); });
@@ -1669,6 +1695,7 @@ const SHARED_FORM_DOM_HELPERS = `
     var checkboxes = deepAll('input[type="checkbox"], [role="checkbox"]', scope);
     for (var c = 0; c < checkboxes.length; c++) {
       var cb = checkboxes[c];
+      if(ignoreControl(cb)) continue;
       var isNativeCb = cb.tagName === 'INPUT';
       var isChecked = isNativeCb ? cb.checked : cb.getAttribute('aria-checked') === 'true';
       if (!(isVisible(cb) || isVisible(cb.closest('label') || cb.parentElement)) || cb.disabled || isChecked) continue;
@@ -1747,7 +1774,7 @@ const SHARED_FORM_DOM_HELPERS = `
     var failedQuestionLabel = null;
 
     async function paceBetweenQuestions() {
-      dbg('field.accepted', { kind: f.kind, label: f.label });
+      dbg('field.accepted', { id: f.id, kind: f.kind, label: f.label });
       await sleep(250 + Math.floor(Math.random() * 150));
     }
 
@@ -2286,6 +2313,7 @@ true;`;
 export function buildProcessCurrentJobScript(options: {
   dryRun: boolean;
   aiFormAgentEnabled: boolean;
+  smartFilter?: boolean;
   manualTapToAvoidCaptcha?: boolean; // Ignored during autonomous runs.
   includeExternalJobs?: boolean;
   excludedKeywords: string[];
@@ -2472,7 +2500,7 @@ export function buildProcessCurrentJobScript(options: {
   }
 
   function getActiveApplyContainer() {
-    var nextPattern = /submit|إرسال|تقديم الطلب|review|مراجعة|next|التالي|متابعة|continue/i;
+    var nextPattern = /submit|إرسال|(?:تقديم|[إا]رسال)\\s+(?:ال)?[اإ]ستمارة|تقديم الطلب|review|مراجعة|next|التالي|متابعة|continue/i;
     var dialogs = deepAll('dialog[open], [role="dialog"], [aria-modal="true"]').filter(isVisible);
     for (var d = 0; d < dialogs.length; d++) {
       if (dialogs[d].querySelector('input, select, textarea') || findActionElement(dialogs[d], nextPattern, false)) return dialogs[d];
@@ -2622,6 +2650,18 @@ export function buildProcessCurrentJobScript(options: {
       return;
     }
 
+    if (${JSON.stringify(Boolean(options.smartFilter))} && !alreadyOpen) {
+      var description=document.querySelector('.jobs-description__content, .jobs-box__html-content, #job-details, [data-testid="job-description"], .show-more-less-html__markup, [class*="job-description"]');
+      var excerpt=(description && description.innerText) || '';
+      if(!excerpt) {
+        var main=document.querySelector('main') || document.body;
+        excerpt=(main.innerText.split(/about the job|job description|وصف الوظيفة|نبذة عن الوظيفة|عن هذه الوظيفة/i)[1] || '');
+      }
+      var mismatch=await askApp({type:'SCREEN_JOB',title:KNOWN_TITLE || headingTitle,description:excerpt.trim().slice(0,500)});
+      if(scriptExpired()) return;
+      if(mismatch) {post({type:'JOB_SKIPPED',reason:'فلتر الوظيفة — '+mismatch,resolvedJobId:resolvedJobId}); return;}
+    }
+
     if (!easyApplyBtn && !alreadyOpen) {
       if (externalApplyBtn) {
         var extAnchor = externalApplyBtn.tagName === 'A'
@@ -2743,14 +2783,14 @@ export function buildProcessCurrentJobScript(options: {
     }
 
     var aiAnswersUsedCount = 0;
-    var easySubmitPattern = /submit application|submit for apply|submit my application|submit & apply|submit and apply|submit registration|complete registration|confirm registration|complete application|confirm application|register & apply|save & submit|submit form|send application|إرسال الطلب|ارسال الطلب|إرسال طلب التوظيف|إرسال طلب|ارسال طلب|تقديم الطلب|تقديم طلب|إرسال التقديم|تأكيد وإرسال|تاكيد وارسال|تأكيد التسجيل|تاكيد التسجيل|إتمام التسجيل|اتمام التسجيل|تسجيل الطلب|حفظ وإرسال|تأكيد التقديم|إتمام التقديم|تأكيد الطلب|إنهاء التقديم|^إرسال$|^ارسال$|^تقديم$|^تسجيل$|^submit$|^finish$/i;
+    var easySubmitPattern = /submit application|submit for apply|submit my application|submit & apply|submit and apply|submit registration|complete registration|confirm registration|complete application|confirm application|register & apply|save & submit|submit form|send application|إرسال الطلب|ارسال الطلب|إرسال طلب التوظيف|إرسال طلب|ارسال طلب|(?:تقديم|[إا]رسال)\\s+(?:ال)?[اإ]ستمارة|تقديم الطلب|تقديم طلب|إرسال التقديم|تأكيد وإرسال|تاكيد وارسال|تأكيد التسجيل|تاكيد التسجيل|إتمام التسجيل|اتمام التسجيل|تسجيل الطلب|حفظ وإرسال|تأكيد التقديم|إتمام التقديم|تأكيد الطلب|إنهاء التقديم|^إرسال$|^ارسال$|^تقديم$|^تسجيل$|^submit$|^finish$/i;
     var easyNextPattern = /review your application|review|مراجعة الطلب|مراجعة|continue to next step|continue|next|التالي|متابعة/i;
-    var easyConfirmPattern = /تم إرسال طلبك|تم ارسال طلبك|تم إرسال الطلب|تم ارسال الطلب|تم إرسال|تم التقدم|تم التقديم|application (was )?sent|application submitted|your application was sent|thanks for applying|thank you for applying/i;
+    var easyConfirmPattern = /تم (?:تقديم|[إا]رسال) (?:ال)?[اإ]ستمار(?:ة|تك)|تم إرسال طلبك|تم ارسال طلبك|تم إرسال الطلب|تم ارسال الطلب|تم التقدم للوظيفة|تم التقديم بنجاح|application (was )?sent|application submitted|your application was sent|thanks for applying|thank you for applying/i;
 
     async function findEasySubmitButton(scope) {
       var btn = findActionElement(scope, easySubmitPattern, false) ||
         findActionElement(scope, easySubmitPattern, true) ||
-        findActionElement(document, /submit application|submit for apply|submit registration|إرسال الطلب|ارسال الطلب|تقديم الطلب|تأكيد التسجيل|إتمام التقديم/i, true);
+        findActionElement(document, /submit application|submit for apply|submit registration|إرسال الطلب|ارسال الطلب|(?:تقديم|[إا]رسال)\\s+(?:ال)?[اإ]ستمارة|تقديم الطلب|تأكيد التسجيل|إتمام التقديم/i, true);
       if (btn) return btn;
       // Scroll ONLY the modal's internal scrollable container instantaneously (NEVER window.scrollTo when Easy Apply modal is open!)
       var activeModal = getOpenEasyApplyModal();
@@ -2768,7 +2808,7 @@ export function buildProcessCurrentJobScript(options: {
       }
       btn = findActionElement(scope, easySubmitPattern, false) ||
         findActionElement(scope, easySubmitPattern, true) ||
-        findActionElement(document, /submit application|submit for apply|submit registration|إرسال الطلب|ارسال الطلب|تقديم الطلب|تأكيد التسجيل|إتمام التقديم/i, true);
+        findActionElement(document, /submit application|submit for apply|submit registration|إرسال الطلب|ارسال الطلب|(?:تقديم|[إا]رسال)\\s+(?:ال)?[اإ]ستمارة|تقديم الطلب|تأكيد التسجيل|إتمام التقديم/i, true);
       if (btn) return btn;
       // If a matching Submit button exists but is momentarily disabled right after last field blur, blur active element and wait up to 1.2s
       var allBtns = deepAll('button, [role="button"], input[type="submit"]', scope || document);
@@ -2932,10 +2972,17 @@ export function buildProcessCurrentJobScript(options: {
         var confirmed = false;
         var submitClicked = false;
         for (var submitTry = 1; submitTry <= 2; submitTry++) {
-          var activeSubmit = (await findEasySubmitButton(getActiveApplyContainer() || document)) || submitBtn;
+          var liveContainer = getActiveApplyContainer();
+          if (!liveContainer) break;
+          var activeSubmit = await findEasySubmitButton(liveContainer);
           if (!activeSubmit) break;
           post({ type: 'SCRIPT_PROGRESS', message: 'جاري الضغط على زر إرسال الطلب (Submit)...' });
           await humanPause(550, 950);
+          if (!activeSubmit.isConnected || activeSubmit.disabled || activeSubmit.getAttribute('aria-disabled') === 'true' || !isVisible(activeSubmit)) {
+            var freshScope = getActiveApplyContainer();
+            activeSubmit = freshScope && await findEasySubmitButton(freshScope);
+            if (!activeSubmit) break;
+          }
           dbg('submit.click', { attempt: submitTry });
           await humanTap(activeSubmit);
           submitClicked = true;
@@ -3306,7 +3353,7 @@ export function buildAutoFillExternalCareerScript(options: {
     return document.querySelector('main') || document.body;
   }
 
-  var extFinalRe = /^(submit|submit application|submit my application|submit form|send application|finish application|complete application|إرسال الطلب|ارسال الطلب|تقديم الطلب|إرسال|ارسال|تأكيد وإرسال)$/i;
+  var extFinalRe = /^(submit|submit application|submit my application|submit form|send application|finish application|complete application|إرسال الطلب|ارسال الطلب|(?:تقديم|[إا]رسال)\\s+(?:ال)?[اإ]ستمارة|تقديم الطلب|إرسال|ارسال|تأكيد وإرسال)$/i;
 
   function findNext(scope) {
     var own = findExtButton(scope, extNextExactRe, true, false);
@@ -3337,6 +3384,7 @@ export function buildAutoFillExternalCareerScript(options: {
     var items = deepAll('[aria-invalid="true"], [role="alert"], .field-error, .invalid-feedback, input:invalid, select:invalid, textarea:invalid', scope).filter(isVisible);
     for (var i = 0; i < items.length; i++) {
       var node = items[i];
+      if(ignoreControl(node)) continue;
       if (node.matches('input, select, textarea')) {
         var label = labelForControl(scope, node);
         var detail = node.validationMessage || extractFieldErrorText(node) || '';
@@ -3400,18 +3448,80 @@ export function buildAutoFillExternalCareerScript(options: {
     return allInputs.length <= 4;
   }
 
+
+  function skipFilePicker(f) {
+    // Styled file pickers often hide the native control behind a visible label.
+    if(f.disabled || f.closest('[inert]') || /honeypot|hp_field|bot[-_]?trap|do[-_ ]?not[-_ ]?fill/i.test([f.id,f.name,f.getAttribute('aria-label')].join(' '))) return true;
+    return !isVisible(f) && !Array.from(f.labels||[]).some(isVisible) &&
+      !isVisible(f.closest('label,.field,.form-group,[class*="upload" i],[class*="resume" i],fieldset') || f.parentElement);
+  }
+  var fileAttempts=new Map();
+  async function attachResume(scope) {
+    if (DRY_RUN || location.protocol!=='https:' || scriptExpired()) return '';
+    var inputs=deepAll('input[type="file"]',scope).filter(function(f){
+      if(skipFilePicker(f) || f.files.length || f.dataset.saiResume) return false;
+      var wrap=f.closest('label,.field,.form-group,[class*="upload" i],[class*="resume" i],fieldset') || f.parentElement;
+
+      var box=wrap && !wrap.matches('body,main,form') && wrap.querySelectorAll('input[type=file]').length===1 ? cleanLabel(wrap.innerText):'';
+      if(/remove file|delete file|حذف الملف|[^\\s,.]+\\.pdf\\b/i.test(box)) return false;
+      var direct=[f.name,f.id,f.getAttribute('aria-label'),Array.from(f.labels||[]).map(function(l){return l.innerText;}).join(' ')].join(' ');
+      var label=direct+' '+box.slice(0,180);
+      if(!isVisible(f) && !/r[eé]sum[eé]|cv|سير/i.test(direct) && !f.closest('[class*="resume" i], [class*="upload" i]')) return false;
+      return /r[eé]sum[eé]|(?:^|[^a-z])cv(?:[^a-z]|$)|curriculum vitae|سير(?:ة|تك)\\s*(?:ال)?ذاتي/i.test(label)
+        && !/cover.?letter|passport|certificate|photo|portfolio|transcript|identity|شهادة|صورة|جواز|خطاب/i.test(label)
+        && (!f.accept || /pdf|application\\/\\*|\\*\\/\\*/i.test(f.accept));
+    });
+    if(inputs.length!==1) return '';
+    var input=inputs[0],key=input.name||input.id||'resume';
+    if(fileAttempts.has(key)) return fileAttempts.get(key);
+    var problem='تعذر إرفاق السيرة في هذا الموقع';
+    fileAttempts.set(key,problem);
+    var data=await askApp({type:'RESUME_REQUEST'});
+    if(!data) {
+      problem='أضف ملف PDF واسم الموقع '+location.hostname+' إلى المواقع المسموح لها في الإعدادات';
+      fileAttempts.set(key,problem);
+      return problem;
+    }
+    if(scriptExpired() || !input.isConnected || input.files.length) return '';
+    for(var attempt=0;attempt<2;attempt++) {
+      if(scriptExpired() || !input.isConnected) break;
+      try {
+        var bytes=Uint8Array.from(atob(data),function(c){return c.charCodeAt(0);});
+        var dt=new DataTransfer();
+        dt.items.add(new File([bytes],'Resume.pdf',{type:'application/pdf'}));
+        input.files=dt.files;
+        if(!input.files.length) continue;
+        input.dataset.saiResume='1';
+        input.dispatchEvent(new Event('input',{bubbles:true}));
+        input.dispatchEvent(new Event('change',{bubbles:true}));
+        await sleep(900);
+        var deadline=Date.now()+12000;
+        while(Date.now()<deadline && scope.querySelector('[aria-busy="true"],progress:not([value]),[role="progressbar"]:not([aria-valuenow="100"])')) await sleep(350);
+        if(input.isConnected && input.getAttribute('aria-invalid')==='true') return 'رفض الموقع ملف السيرة الذاتية';
+        fileAttempts.set(key,'');
+        post({type:'SCRIPT_PROGRESS',message:'أُرفق ملف السيرة في نموذج الشركة، جارٍ فحص الحقول'});
+        return '';
+      } catch(e) { if(input.dataset.saiResume) break; }
+    }
+    return problem;
+  }
+
   function hasRequiredEmptyFileUpload(scope) {
     var files = deepAll('input[type="file"]', scope || document);
     for (var i = 0; i < files.length; i++) {
       var f = files[i];
-      if (f.files && f.files.length > 0) continue;
+      if (skipFilePicker(f) || (f.files && f.files.length > 0)) continue;
       var wrap = f.closest('label, .field, .form-group, [class*="upload" i], [class*="resume" i], fieldset') || f.parentElement;
-      var wrapTxt = wrap ? normalize(wrap.innerText || wrap.textContent || '') : '';
-      // If a resume filename is already attached/imported inside this upload box, do not block Submit!
-      if (/\\.(pdf|docx?|rtf)\\b|remove file|delete file|حذف الملف/i.test(wrapTxt)) continue;
-      var lbl = labelForControl(scope || document, f);
-      var req = isControlRequired(f, lbl) || (/resume|cv|سيرة ذاتية/i.test(wrapTxt) && /\\*|required|مطلوب/i.test(wrapTxt));
-      var visibleContainer = isVisible(f) || isVisible(wrap);
+      var local = wrap && !wrap.matches('form,main,body') && wrap.querySelectorAll('input,textarea,select').length === 1;
+      var wrapTxt = local ? normalize(wrap.innerText || wrap.textContent || '') : '';
+      var linked = Array.from(f.labels || []).map(function(l) { return l.innerText || l.textContent; }).join(' ');
+      var lbl = cleanLabel(linked || f.getAttribute('aria-label') || (local ? wrapTxt : ''));
+      var mandatory = f.required || f.getAttribute('aria-required') === 'true';
+      if (!mandatory && /optional|not required|اختياري|غير مطلوب/i.test(lbl)) continue;
+      // A list of accepted file extensions is not an uploaded file.
+      if (!mandatory && /remove file|delete file|حذف الملف|[^\\s,.]+\\.(pdf|docx?|rtf)\\b/i.test(wrapTxt)) continue;
+      var req = mandatory || isControlRequired(f, lbl);
+      var visibleContainer = isVisible(f) || isVisible(wrap) || Array.from(f.labels||[]).some(isVisible);
       if (req && visibleContainer) return true;
     }
     return false;
@@ -3419,7 +3529,7 @@ export function buildAutoFillExternalCareerScript(options: {
 
   function hasSuccessConfirmation() {
     var txt = cleanLabel(deepText(document.body)).slice(0, 4000);
-    if (/thank you for applying|thanks for applying|application (?:has been |was )?(?:successfully )?(?:received|submitted|sent)|we('ve| have) received your application|you have successfully applied|تم تقديم طلبك بنجاح|تم استلام طلبك|تم إرسال طلبك|تم ارسال طلبك|شكراً لتقديمك|شكرا لتقديمك|تم التقديم بنجاح/i.test(txt)) {
+    if (/thank you for applying|thanks for applying|application (?:has been |was )?(?:successfully )?(?:received|submitted|sent)|we('ve| have) received your application|you have successfully applied|تم تقديم طلبك بنجاح|تم استلام طلبك|تم (?:تقديم|[إا]رسال) (?:ال)?[اإ]ستمار(?:ة|تك)|تم إرسال طلبك|تم ارسال طلبك|شكراً لتقديمك|شكرا لتقديمك|تم التقديم بنجاح/i.test(txt)) {
       return true;
     }
     return false;
@@ -3439,8 +3549,8 @@ export function buildAutoFillExternalCareerScript(options: {
   var extCtaExactRe = /^(apply|apply now|apply for this job|apply for job|apply for position|apply for this position|apply to job|apply to this job|apply manually|start application|apply online|quick apply|easy apply|fast apply|instant apply|one-click apply|submit for apply|تقدم|تقدم الآن|تقدم الان|التقدم للوظيفة|التقديم للوظيفة|تقديم للوظيفة|التقدم|التقديم|التقديم السريع|التقدم السريع|تقديم سريع|تقدم سريع|التقديم الفوري|تقديم فوري|قدّم الآن|تقديم الآن|تقديم الان|ابدأ التقديم)$/i;
   var extCtaLooseRe = /apply for this|apply for job|apply for position|apply to this|apply now|apply manually|start application|quick apply|fast apply|instant apply|submit for apply|التقدم للوظيفة|التقديم للوظيفة|تقدم لهذه الوظيفة|ابدأ التقديم|التقديم السريع|التقدم السريع|تقديم سريع/i;
 
-  var extSubmitExactRe = /^(submit|submit application|submit for apply|submit & apply|submit and apply|submit registration|complete registration|confirm registration|register & apply|register and apply|save & submit|save and submit|submit my application|submit form|submit resume|submit cv|confirm & submit|confirm and submit|confirm & apply|apply|apply now|apply for this job|send application|send my application|complete application|finish|finish application|register|إرسال الطلب|ارسال الطلب|إرسال طلب|ارسال طلب|إرسال|ارسال|تقديم الطلب|تقديم طلب|تقديم|تأكيد وإرسال|تاكيد وارسال|تأكيد التسجيل|تاكيد التسجيل|إتمام التسجيل|اتمام التسجيل|تسجيل الطلب|تسجيل|حفظ وإرسال|إرسال التسجيل|إتمام التقديم|إتمام الطلب|تأكيد التقديم)$/i;
-  var extSubmitLooseRe = /submit application|submit for apply|submit & apply|submit and apply|submit registration|complete registration|confirm registration|register & apply|register and apply|save & submit|submit my application|send application|send my application|confirm & submit|confirm and submit|complete application|إرسال الطلب|ارسال الطلب|تقديم الطلب|تأكيد وإرسال|تأكيد التسجيل|تاكيد التسجيل|إتمام التسجيل|تسجيل الطلب|حفظ وإرسال|إتمام التقديم/i;
+  var extSubmitExactRe = /^(submit|submit application|submit for apply|submit & apply|submit and apply|submit registration|complete registration|confirm registration|register & apply|register and apply|save & submit|save and submit|submit my application|submit form|submit resume|submit cv|confirm & submit|confirm and submit|confirm & apply|apply|apply now|apply for this job|send application|send my application|complete application|finish|finish application|register|إرسال الطلب|ارسال الطلب|إرسال طلب|ارسال طلب|إرسال|ارسال|(?:تقديم|[إا]رسال)\\s+(?:ال)?[اإ]ستمارة|تقديم الطلب|تقديم طلب|تقديم|تأكيد وإرسال|تاكيد وارسال|تأكيد التسجيل|تاكيد التسجيل|إتمام التسجيل|اتمام التسجيل|تسجيل الطلب|تسجيل|حفظ وإرسال|إرسال التسجيل|إتمام التقديم|إتمام الطلب|تأكيد التقديم)$/i;
+  var extSubmitLooseRe = /submit application|submit for apply|submit & apply|submit and apply|submit registration|complete registration|confirm registration|register & apply|register and apply|save & submit|submit my application|send application|send my application|confirm & submit|confirm and submit|complete application|إرسال الطلب|ارسال الطلب|(?:تقديم|[إا]رسال)\\s+(?:ال)?[اإ]ستمارة|تقديم الطلب|تأكيد وإرسال|تأكيد التسجيل|تاكيد التسجيل|إتمام التسجيل|تسجيل الطلب|حفظ وإرسال|إتمام التقديم/i;
 
   var extNextExactRe = /^(next|next step|continue|save and continue|save & continue|proceed|review|review application|التالي|الخطوة التالية|متابعة|حفظ ومتابعة|مراجعة|مراجعة الطلب)$/i;
 
@@ -3531,6 +3641,7 @@ export function buildAutoFillExternalCareerScript(options: {
 
     var totalFilled = 0;
     var nextTries = new Map();
+    var revisitedFields = new Set();
     var lastUnanswerable = null;
     var pageTitle = normalize(
       (document.querySelector('h1') && document.querySelector('h1').innerText) ||
@@ -3539,7 +3650,7 @@ export function buildAutoFillExternalCareerScript(options: {
       'طلب توظيف خارجي'
     ).slice(0, 120);
 
-    for (var step = 1; step <= 10; step++) {
+    externalSteps: for (var step = 1; step <= 10; step++) {
       if (detectCaptcha()) {
         window.ReactNativeWebView.postMessage(JSON.stringify({
           type: 'CAPTCHA_DETECTED',
@@ -3575,6 +3686,9 @@ export function buildAutoFillExternalCareerScript(options: {
 
       rejectMissingOtp(document);
 
+      var resumeIssue=await attachResume(container);
+      if(scriptExpired()) return;
+      if(!container.isConnected || pickBestFormContainer()!==container) continue;
       lastUnanswerable = null;
       var fields = scanUnansweredFields(container, true);
       var stepKey = externalFingerprint(container);
@@ -3604,7 +3718,7 @@ export function buildAutoFillExternalCareerScript(options: {
         await humanPause(350, 600);
       }
 
-      var needsResumeFile = hasRequiredEmptyFileUpload(container);
+      var needsResumeFile = false;
 
       var allowRegSubmit = totalFilled > 0 || fields.length > 0;
       async function findExtSubmitButton(scope) {
@@ -3660,7 +3774,23 @@ export function buildAutoFillExternalCareerScript(options: {
         submitBtn = nextBtn ? null : await findExtSubmitButton(container);
       }
 
-      if (lastUnanswerable && scanUnansweredFields(container, false).length) {
+      if (!container.isConnected || pickBestFormContainer() !== container) continue;
+      // A previous answer can reveal required follow-up questions without a navigation.
+      var pending = scanUnansweredFields(container, false).filter(function(f) { return f.required; });
+      var added = pending.filter(function(f) {
+        return !fields.some(function(old) { return old.label === f.label && old.kind === f.kind; });
+      });
+      var pendingKey = added.map(function(f) { return f.kind + ':' + f.label; }).join('|');
+      if (AI_ENABLED && pendingKey && !revisitedFields.has(pendingKey)) {
+        revisitedFields.add(pendingKey);
+        continue;
+      }
+      needsResumeFile = hasRequiredEmptyFileUpload(container);
+      if(needsResumeFile && resumeIssue) {
+        post({type:'JOB_FAILED',reason:resumeIssue,externalUrl:location.href,resolvedJobId:RESOLVED_JOB_ID});return;
+      }
+      if (lastUnanswerable && pending.length) {
+        if (needsResumeFile) lastUnanswerable += ' • يوجد مرفق إلزامي فارغ في موقع الشركة';
         post({ type: 'JOB_FAILED', reason: lastUnanswerable, externalUrl: location.href,
           questionLabel: appliedRes && appliedRes.failedQuestionLabel, resolvedJobId: RESOLVED_JOB_ID });
         return;
@@ -3671,8 +3801,8 @@ export function buildAutoFillExternalCareerScript(options: {
           post({
             type: 'JOB_MANUAL_REQUIRED',
             reason: totalFilled > 0
-              ? ('عبّأ الوكيل ' + totalFilled + ' حقول في موقع الشركة — بقي رفع ملف السيرة الذاتية (CV) والضغط على إرسال')
-              : 'موقع الشركة يطلب رفع ملف السيرة الذاتية (CV)',
+              ? ('عبّأ الوكيل ' + totalFilled + ' حقول في موقع الشركة — بقي مرفق إلزامي في موقع الشركة، ولم يُرسل الطلب')
+              : 'موقع الشركة يطلب رفع ملف إلزامي',
             externalUrl: location.href,
             resolvedJobId: RESOLVED_JOB_ID
           });
@@ -3699,10 +3829,17 @@ export function buildAutoFillExternalCareerScript(options: {
 
         var confirmed = false;
         for (var extSubTry = 1; extSubTry <= 2; extSubTry++) {
-          var liveSubmit = (await findExtSubmitButton(container)) || submitBtn;
+          var currentScope = pickBestFormContainer();
+          var liveSubmit = await findExtSubmitButton(currentScope);
           if (!liveSubmit) break;
           post({ type: 'SCRIPT_PROGRESS', message: 'جاري الضغط على زر إرسال الطلب (Submit) في موقع الشركة...' });
           await humanPause(550, 950);
+          if (scriptExpired()) return;
+          if (!liveSubmit.isConnected || liveSubmit.disabled || liveSubmit.getAttribute('aria-disabled') === 'true' ||
+              currentScope !== pickBestFormContainer() || findNext(currentScope) || hasRequiredEmptyFileUpload(currentScope)) {
+            if (extSubTry === 1) continue externalSteps;
+            break;
+          }
           dbg('submit.click', { external: true, attempt: extSubTry, btnText: cleanLabel(liveSubmit.innerText || liveSubmit.value || '').slice(0, 40) });
           await humanTap(liveSubmit);
 
@@ -3773,7 +3910,7 @@ export function buildAutoFillExternalCareerScript(options: {
         if (needsResumeFile && step === 1 && totalFilled === 0) {
           post({
             type: 'JOB_MANUAL_REQUIRED',
-            reason: 'موقع الشركة يطلب رفع ملف السيرة الذاتية (CV) قبل المتابعة',
+            reason: 'موقع الشركة يطلب رفع ملف إلزامي قبل المتابعة',
             externalUrl: location.href,
             resolvedJobId: RESOLVED_JOB_ID
           });
@@ -3858,7 +3995,7 @@ export function buildConfirmSubmittedScript(runId?: string): string {
   function check() {
     if (window.__SAI_ABORT__ || location.href !== url || window.__SAI_CONFIRMING__ !== checkKey) return;
     var txt = String((document.body && (document.body.innerText || document.body.textContent)) || '').replace(/\\s+/g, ' ').trim().slice(0, 4000);
-    var confirmed = /thank you for applying|thanks for applying|application (?:has been |was )?(?:successfully )?(?:received|submitted|sent)|we('ve| have) received your application|you have successfully applied|تم تقديم طلبك بنجاح|تم استلام طلبك|تم إرسال طلبك|تم إرسال الطلب|تم ارسال الطلب|تم ارسال طلبك|شكرا لتقديمك|شكراً لتقديمك|تم التقديم بنجاح/i.test(txt);
+    var confirmed = /thank you for applying|thanks for applying|application (?:has been |was )?(?:successfully )?(?:received|submitted|sent)|we('ve| have) received your application|you have successfully applied|تم تقديم طلبك بنجاح|تم استلام طلبك|تم (?:تقديم|[إا]رسال) (?:ال)?[اإ]ستمار(?:ة|تك)|تم إرسال طلبك|تم إرسال الطلب|تم ارسال الطلب|تم ارسال طلبك|شكرا لتقديمك|شكراً لتقديمك|تم التقديم بنجاح/i.test(txt);
     var otp = document.querySelector('input[autocomplete="one-time-code"],input[name*="otp" i],input[name*="verificationCode" i]');
     if (otp && !otp.value && otp.getClientRects().length) {
       window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'OTP_REQUIRED', runId: ${JSON.stringify(runId || '')}, label: 'OTP' }));

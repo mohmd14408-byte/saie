@@ -24,6 +24,8 @@ async function readGroqKey(): Promise<string> {
 const SETTINGS_STORAGE_KEY = 'sai_user_settings_v1';
 
 export const settingsSchema = z.object({
+  smartFilter: z.boolean(),
+  resumeHosts: z.string(),
   jobTitle: z.string().trim().min(2, 'أدخل نوع الوظيفة (حرفين على الأقل)'),
   city: z.string().trim().min(2, 'أدخل اسم المدينة'),
   excludedKeywordsText: z.string(),
@@ -61,6 +63,8 @@ export const settingsSchema = z.object({
 export type AppSettings = z.infer<typeof settingsSchema>;
 
 export const DEFAULT_SETTINGS: AppSettings = {
+  smartFilter: true,
+  resumeHosts: '',
   jobTitle: 'أخصائي موارد بشرية',
   city: 'الرياض',
   excludedKeywordsText: 'تمهير، تدريب تعاوني، Intern، Senior، Director، مبيعات',
