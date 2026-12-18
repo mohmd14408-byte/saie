@@ -1,6 +1,7 @@
+import {dailyReport,todayDateString} from '@/db/client';
 import React, { useMemo, useState } from 'react';
 import {
-  FlatList,
+  FlatList, Share, Modal, ScrollView,
   Pressable,
   StyleSheet,
   Text,
@@ -26,7 +27,19 @@ const STATUS_META: Record<
 
 export default function HistoryScreen() {
   const { t } = useTranslation();
-  const { settings, history, retrySingleJob, openJobManually, phase } = useRunContext();
+  const { todayStats, settings, history, retrySingleJob, openJobManually, phase } = useRunContext();
+  const [report,setReport]=useState<string[][]>([]);
+  function openReport(){
+    const m=dailyReport();
+    setReport([
+      ['إعلانات ظهرت قبل إزالة التكرار',m.found],['مكرر أو مؤجل في دفعات مكتملة',m.duplicates],
+      ['شركات مستبعدة من النتائج',m.excluded],['محاولات فعلية في الدفعات',m.opened],
+      ['طلبات مؤكدة اليوم',todayStats.applied],['تجارب ناجحة',todayStats.dryRun],
+      ['إرسال دون تأكيد',m.unknown],['تعذر التحقق أو طلب الرمز',m.otp],
+      ['ضغط على الموقع أو مهلة انتظار',m.busy],['انتهاء مهلة الخطوة',m.timeout],
+      ['حقول مرفوضة',m.rejected],['محاولات استعادة النموذج',m.recovery],['تعذر قراءة لوحة شركة',m.feedErrors]
+    ].map(([label,value])=>[String(label),String(value||0)]));
+  }
   const [filter, setFilter] = useState<HistoryFilter>('all');
   const [exportNote, setExportNote] = useState<string | null>(null);
 
@@ -114,6 +127,23 @@ export default function HistoryScreen() {
 
   return (
     <View style={styles.screen}>
+      <Pressable onPress={openReport} style={{backgroundColor:'#075985',margin:12,borderRadius:14,padding:15}}>
+        <Text style={{textAlign:'center',color:'white',fontWeight:'700'}}>تقرير اليوم والتشخيص  ·  {todayStats.applied} طلب مؤكّد</Text>
+      </Pressable>
+      <Modal visible={report.length>0} animationType="slide" presentationStyle="pageSheet" onRequestClose={()=>setReport([])}>
+        <ScrollView contentContainerStyle={{padding:22,paddingBottom:48}}>
+          <Pressable onPress={()=>setReport([])}><Text style={{color:'#075985',paddingVertical:12}}>إغلاق</Text></Pressable>
+          <Text style={{fontSize:24,fontWeight:'800',textAlign:'right'}}>تقرير سعي اليومي</Text>
+          <Text style={{color:'#475569',textAlign:'right',marginVertical:12}}>{todayDateString()} · تشمل مؤشرات التشخيص وضع التجربة وقد تتداخل أسباب التعثر.</Text>
+          {report.map(([label,n])=><View key={label} style={{flexDirection:'row-reverse',paddingVertical:14,borderBottomWidth:1,borderColor:'#e2e8f0'}}>
+            <Text style={{flex:1,textAlign:'right',fontSize:15}}>{label}</Text>
+            <Text style={{fontSize:18,fontWeight:'700',color:'#047857'}}>{n}</Text>
+          </View>)}
+          <Pressable style={{backgroundColor:'#047857',padding:16,borderRadius:12,marginTop:18}} onPress={()=>Share.share({message:['سعي · '+todayDateString(),...report.map(r=>r.join(' — '))].join('\n')}).catch(()=>setExportNote('تعذرت مشاركة التقرير'))}>
+            <Text style={{textAlign:'center',color:'white',fontWeight:'700'}}>مشاركة الأرقام فقط دون بيانات شخصية</Text>
+          </Pressable>
+        </ScrollView>
+      </Modal>
       {/* Top Filter & Export Bar */}
       <View style={styles.toolbar}>
         <View style={styles.filterRow}>

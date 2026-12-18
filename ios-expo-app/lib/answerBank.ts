@@ -18,7 +18,7 @@ export async function answerWithBank(p:Params, learn:(row:BankRow,id:string)=>vo
         const cached=bankLookup(key);
         if(cached?.answer && (!local || cached.source==='user')) {
           const a=validateAnswer(f,{canAnswer:true,value:cached.answer});
-          if(a.canAnswer) { saved.set(f.id,a); continue; }
+          if(a.canAnswer && !(f.errorText && cached.source==='groq')) { if(cached.source==='groq') learn(cached,f.id); saved.set(f.id,a); continue; }
         }
       } catch { /* The form still works when storage is unavailable. */ }
     }

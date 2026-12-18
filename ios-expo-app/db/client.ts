@@ -40,6 +40,10 @@ export function initializeDatabase(): void {
         key TEXT PRIMARY KEY, question TEXT NOT NULL, kind TEXT NOT NULL, choices TEXT NOT NULL,
         answer TEXT NOT NULL, source TEXT NOT NULL, context TEXT NOT NULL, updated INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS daily_events (day TEXT, event TEXT, total INTEGER, PRIMARY KEY(day,event));
+      CREATE TABLE IF NOT EXISTS application_guards (
+        key TEXT PRIMARY KEY, expires INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS applications (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         job_external_id TEXT NOT NULL,
@@ -239,3 +243,47 @@ export function writeBank(row:BankRow) {
 }
 export function forgetAnswer(key:string) { sqlite.runSync('DELETE FROM answer_bank WHERE key=?',key); }
 export function clearLearnedAnswers() { sqlite.runSync("DELETE FROM answer_bank WHERE source='groq'"); }
+
+
+// Persist only the vacancy ID or hostname. Never store OTPs, email addresses or redirect tokens.
+export function blockRetry(key: string, minutes: number) {
+  sqlite.runSync('INSERT INTO application_guards(key,expires) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET expires=max(expires,excluded.expires)',
+    key,Date.now()+minutes*60000);
+}
+
+export function retryBlocked(key: string) {
+  return !!sqlite.getFirstSync('SELECT 1 FROM application_guards WHERE key=? AND expires>?',key,Date.now());
+}
+
+export function recentAttempts(dry: boolean) {
+  const now=Date.now(), day=86400000;
+  sqlite.runSync('DELETE FROM application_guards WHERE expires<=?',now);
+  const jobs=new Set<string>(), companies=new Set<string>();
+  const rows=sqlite.getAllSync<{id:string;company:string;stamp:number;reason:string}>(
+    `SELECT job_external_id AS id,company_normalized AS company,created_at AS stamp,coalesce(reason,'') AS reason
+     FROM applications WHERE is_dry_run=? AND status IN ('failed','skipped','manual_required') AND created_at>=?`,
+    dry?1:0,now-30*day);
+  for (const row of rows) {
+    if (/HOST_COOLDOWN|كلمة مستبعدة|نفس الشركة خلال|تم إيقاف الدفعة/.test(row.reason)) continue;
+    if (row.stamp>=now-7*day || /SUBMIT_UNCONFIRMED|لم يظهر تأكيد الإرسال|لم يتم تأكيد الإرسال/.test(row.reason)) jobs.add(row.id);
+    if (row.stamp>=now-day && row.company && !/فلتر|استبعاد|لا تناسب/.test(row.reason)) companies.add(row.company);
+  }
+  return {jobs,companies};
+}
+
+export function metric(event:string,count=1) {
+  try {
+    sqlite.runSync('INSERT INTO daily_events(day,event,total) VALUES(?,?,?) ON CONFLICT(day,event) DO UPDATE SET total=total+excluded.total',todayDateString(),event,count);
+  } catch { /* Reporting must not interrupt an application. */ }
+}
+export function dailyReport() {
+  return Object.fromEntries(sqlite.getAllSync<{event:string;total:number}>('SELECT event,total FROM daily_events WHERE day=?',todayDateString()).map(r=>[r.event,r.total])) as Record<string,number>;
+}
+export function recentRoles(dry:boolean) {
+  return sqlite.getAllSync<{title:string;company:string;city:string}>(
+    "SELECT title,company,city FROM applications WHERE is_dry_run=? AND created_at>=? AND (status IN ('applied','dry_run') OR reason LIKE '%تأكيد الإرسال%')",
+    dry?1:0,Date.now()-30*86400000);
+}
+export function rejectLearned(key:string) {
+  sqlite.runSync("UPDATE answer_bank SET answer='',source='pending',updated=? WHERE key=? AND source='groq'",Date.now(),key);
+}

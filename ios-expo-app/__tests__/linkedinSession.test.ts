@@ -796,14 +796,14 @@ describe('captcha detection, human-like tap, and field scanning', () => {
     expect(processJs).toContain('rejectMissingOtp(container)');
     expect(processJs).not.toContain('otp.verify_click');
 
-    // Guaranteed final Submit (including Registration submit + 2 attempts)
+    // Guaranteed final Submit (including Registration submit, single click)
     expect(processJs).toContain('async function findEasySubmitButton');
     expect(processJs).toContain('submit registration');
     expect(processJs).toContain('تأكيد التسجيل');
-    expect(processJs).toContain('submitTry <= 2');
+    expect(processJs).toContain('submitTry <= 1');
     expect(extJs).toContain('async function findExtSubmitButton');
     expect(extJs).toContain('allowRegSubmit');
-    expect(extJs).toContain('extSubTry <= 2');
+    expect(extJs).toContain('extSubTry <= 1');
   });
 
   it('handles Arabic hamza normalization, last job title, CIPD, and truthful CV fallback for Yes/No, years, and open-ended experience prompts', () => {
@@ -917,5 +917,31 @@ describe('captcha detection, human-like tap, and field scanning', () => {
     // dismissModalSafely() must ONLY be invoked in DRY_RUN and post-confirmed Submit (2 call sites + 1 definition = 3 occurrences)
     const dismissMatches = processJs.match(/dismissModalSafely\(/g) || [];
     expect(dismissMatches.length).toBe(3);
+  });
+});
+
+describe('pagination and post-submit confirmation', () => {
+  it('keeps filters and sorts by newest when paging', () => {
+    const query = new URL(buildLinkedInEasyApplySearchUrl('HR', 'Riyadh', true, 25)).searchParams;
+    expect(query.get('start')).toBe('25');
+    expect(query.get('sortBy')).toBe('DD');
+    expect(query.get('f_AL')).toBe('true');
+    expect(buildLinkedInEasyApplySearchUrl('HR', 'Riyadh', false)).not.toContain('start=');
+  });
+  it.each([
+    ['Too Many Attempts. Try Again Later. Try again in 30 minutes.', 'RATE_LIMIT', 30],
+    ['حاول مرة أخرى بعد ٤٥ دقيقة','RATE_LIMIT',45],
+    ['We could not send your verification code','OTP_NOT_SENT',30],
+    ['Service temporarily unavailable','SITE_BUSY',15],
+    ['تم إرسال السيرة الذاتية','JOB_APPLIED',undefined],
+  ] as const)('handles %s without pressing Continue', (text, result, minutes) => {
+    const postMessage = jest.fn();
+    const page = {body:{innerText:text},querySelector:()=>null};
+    const run = new Function('window','document','location',buildConfirmSubmittedScript('check'));
+    run({ReactNativeWebView:{postMessage}},page,{href:'https://example.test/jobs/123'});
+    expect(postMessage).toHaveBeenCalledTimes(1);
+    const message=JSON.parse(postMessage.mock.calls[0][0]);
+    expect(message.errorCode || message.type).toBe(result);
+    expect(message.minutes).toBe(minutes);
   });
 });

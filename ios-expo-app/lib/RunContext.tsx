@@ -10,8 +10,9 @@ import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
 import * as Linking from 'expo-linking';
 import { useRouter } from 'expo-router';
 import {
-  getTodaySummaryStats,
+  getTodaySummaryStats, metric, recentRoles, rejectLearned,
   hasAppliedToCompanyWithinDays,
+  recentAttempts, retryBlocked, blockRetry,
   hasRecordedJobForMode,
   listApplications,
   normalizeCompanyName,
@@ -21,6 +22,7 @@ import {
 import type { ApplicationRow } from '@/db/schema';
 import { debugLog } from '@/lib/debugLog';
 import { answerWithBank } from './answerBank';
+import {postingIdentity,discover,rankJob,fingerprint,safeCheckpoint,companyKey} from './discovery';
 import { assessJob, searchTitles } from './automation';
 import { resumeForSite } from './resume';
 import { writeBank, clearLearnedAnswers, type BankRow } from '@/db/client';
@@ -180,6 +182,8 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
   const progressRef = useRef<((step: string, data: unknown) => void) | null>(null);
   const activeRunIdRef = useRef<string | null>(null);
   const lastHeartbeatRef = useRef<number>(0);
+  const checkpoint=useRef({url:'',stage:'',submitted:false});
+  const activeVacancy = useRef('');
   const submitClickedRef = useRef<boolean>(false);
   const lastAgentErrorRef = useRef<{
     errorNote?: string;
@@ -341,7 +345,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
       const msg = JSON.parse(rawData) as ScriptBridgeMessage;
 
       if ('runId' in msg && msg.runId && msg.runId !== activeRunIdRef.current) return;
-      if (msg.type==='SCREEN_JOB' || msg.type==='RESUME_REQUEST') {
+      if (msg.type==='SCREEN_JOB' || msg.type==='RESUME_REQUEST' || msg.type==='EMAIL_GATE') {
         if (!msg.runId || msg.runId!==activeRunIdRef.current || !nativeUrl || typeof msg.href!=='string' ||
           abortFlagRef.current || !/^[a-z0-9_]{1,70}$/i.test(msg.token)) return;
         // WKWebView reports the original frame URL after history.pushState.
@@ -360,6 +364,13 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         } else {
           if(!externalPageRef.current || !msg.runId.startsWith('ext_') || isTrustedLinkedInUrl(nativeUrl) ||
               !snapshot.includeExternalJobs || snapshot.dryRunMode || submitClickedRef.current) return;
+          if (msg.type==='EMAIL_GATE') {
+            const key='gate:'+activeVacancy.current;
+            if (!activeVacancy.current || retryBlocked(key)) {send('blocked');return;}
+            blockRetry(key,30);
+            send('ok');
+            return;
+          }
           const count=resumeRequests.current.get(nativeUrl)||0;
           if(count>=2) {send('');return;}
           resumeRequests.current.set(nativeUrl,count+1);
@@ -396,12 +407,25 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
       if (msg.type === 'SCRIPT_HEARTBEAT') return;
 
       if (msg.type === 'SCRIPT_DEBUG') {
+        if (msg.step==='field.rejected' && msg.runId && msg.runId===activeRunIdRef.current) {
+          const row=candidates.current.get((msg.data as {id:string})?.id);
+          if(row) { accepted.current.delete(row.key); rejectLearned(row.key); }
+          metric('rejected');
+        }
         if(msg.step==='field.accepted' && msg.runId && msg.runId===activeRunIdRef.current) {
           const row=candidates.current.get((msg.data as {id:string})?.id);
           if(row) accepted.current.set(row.key,row);
         }
         progressRef.current?.(msg.step, msg.data);
-        if (msg.step === 'submit.click') submitClickedRef.current = true;
+        if (msg.step === 'submit.click' && activeRunIdRef.current && msg.runId === activeRunIdRef.current) {
+          checkpoint.current.submitted=true;
+          submitClickedRef.current = true;
+          if (activeVacancy.current && !settingsRef.current.dryRunMode) {
+            blockRetry('job:'+activeVacancy.current,30*1440);
+            const posting=postingIdentity(lastLoadedUrlRef.current);
+            if(posting && posting!==activeVacancy.current) blockRetry('job:'+posting,30*1440);
+          }
+        }
         if (msg.step === 'external.click' && msg.data && typeof msg.data === 'object') {
           const d = msg.data as { href?: string; resolvedJobId?: string };
           externalApplyClickedRef.current = {
@@ -669,6 +693,19 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         const finish = (msg: ScriptBridgeMessage) => {
           if (finished) return;
           finished = true;
+          if (runId && (msg.type==='JOB_FAILED'||msg.type==='JOB_MANUAL_REQUIRED') && !settingsRef.current.dryRunMode) {
+            const period = Number((msg as {minutes?:number}).minutes);
+            if (externalUrl && ['RATE_LIMIT','SITE_BUSY'].includes(msg.errorCode || '')) {
+              const current=lastLoadedUrlRef.current || externalUrl;
+              if (/^https?:\/\//i.test(current) && !isTrustedLinkedInUrl(current)) {
+                try { blockRetry('host:'+new URL(current).hostname,Number.isFinite(period)?Math.min(43200,Math.max(1,period)):30); }
+                catch { debugLog('job','host guard write failed'); }
+              }
+            }
+            if (submitClickedRef.current && !msg.reason.includes('تأكيد')) {
+              msg = {...msg,reason:msg.reason+' — لم يتم تأكيد الإرسال، لن نكرر الضغط'};
+            }
+          }
           if (runId && (msg.type==='JOB_APPLIED'||msg.type==='JOB_DRY_RUN_OK')) {
             for(const row of accepted.current.values()) {
               try { writeBank(row); } catch { debugLog('bank','write failed'); }
@@ -740,6 +777,17 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         let validation = '';
         progressRef.current = (step, data) => {
           const info = data as { fields?: string; path?: string; validation?: string; message?: string; text?: string } | undefined;
+          if (step==='external.step') {
+            const stage=JSON.stringify(info?.fields||'');
+            if(stage!==checkpoint.current.stage) {
+              checkpoint.current.stage=stage;
+              checkpoint.current.url=safeCheckpoint(lastLoadedUrlRef.current);
+            }
+          }
+          if(step==='external.engine'){
+            const name=(data as {name?:string})?.name;
+            if(name && /^(Greenhouse|Lever|Workday|Oracle|Workable|Zoho|Ashby|Generic)$/.test(name)) setStatusMessage('فحص نموذج الشركة · '+name);
+          }
           if (step === 'external.start') {
             // The previous document no longer owns any pending AI request.
             agentWaitRef.current = null;
@@ -784,6 +832,15 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
           timer = setTimeout(() => {
             timer = undefined;
             if (finished || abortFlagRef.current || activeRunIdRef.current !== runId) return;
+            if (!submitClickedRef.current && !settingsRef.current.dryRunMode && retryBlocked('host:'+new URL(url).hostname)) {
+              finish({type:'JOB_FAILED',errorCode:'HOST_COOLDOWN',reason:'الموقع في فترة انتظار بعد تعذر التحقق أو بلوغ حد المحاولات'});
+              return;
+            }
+            const posting=postingIdentity(url);
+            if (posting && !submitClickedRef.current && !settingsRef.current.dryRunMode && retryBlocked('job:'+posting)) {
+              finish({type:'JOB_SKIPPED',reason:'سبق الضغط على الإرسال لنفس الإعلان عبر مصدر آخر'});
+              return;
+            }
             // Never repeat Submit after a redirect with an unknown outcome.
             const source = submitClickedRef.current ? buildConfirmSubmittedScript(runId || undefined) : script;
             inject(`if (location.href === new URL(${JSON.stringify(url)}).href &&
@@ -846,7 +903,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
       if (version !== manualRequest.current) return;
       settingsRef.current = latest;
       setStatusMessage('الوكيل الذكي يفحص حقول الصفحة الحالية...');
-      driver.inject(buildFillCurrentPageFormScript());
+      driver.inject(buildFillCurrentPageFormScript(latest.city));
       setTimeout(() => {
         if (version !== manualRequest.current) return;
         endManualFill();
@@ -867,6 +924,26 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
       if (recoveryRef.current) await recoveryRef.current;
       if (abortFlagRef.current) return { type: 'JOB_SKIPPED', reason: 'تم إيقاف الدفعة' };
       const version = processVersionRef.current;
+      activeVacancy.current = job.jobExternalId;
+      checkpoint.current={url:'',stage:'',submitted:false};
+      const runExternal = async (url:string,resolvedJobId:string):Promise<ScriptBridgeMessage> => {
+        for(let pass=0;pass<2;pass++) {
+          if (abortFlagRef.current) return {type:'JOB_SKIPPED',reason:'تم إيقاف الدفعة'};
+          const runId='ext_'+Date.now()+'_'+pass;
+          const script=buildAutoFillExternalCareerScript({runId,dryRun:currentSettings.dryRunMode,
+            aiFormAgentEnabled:currentSettings.aiFormAgentEnabled,city:currentSettings.city,knownTitle:job.title,knownCompany:job.company,resolvedJobId});
+          const result=await runInjectedScript(script,45000,runId,url);
+          if(pass || result.type!=='JOB_FAILED' || result.errorCode!==PROCESS_TERMINATED ||
+            checkpoint.current.submitted || !checkpoint.current.url || retryBlocked('gate:'+job.jobExternalId)) return result;
+          if(recoveryRef.current) await recoveryRef.current;
+          if(abortFlagRef.current) return result;
+          setStatusMessage('استعادة نموذج الشركة بعد إعادة تشغيل المتصفح');
+          metric('recovery');
+          url=await waitForNavigation(checkpoint.current.url);
+          if(!url || safeCheckpoint(url)!==checkpoint.current.url) return result;
+        }
+        return terminatedJob('');
+      };
       setCurrentJobTitle(`${job.title} — ${job.company}`);
       setPhase('processing');
       lastAgentErrorRef.current = null;
@@ -878,8 +955,12 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         }
         setStatusMessage('جاري الانتقال لصفحة الوظيفة...');
         const id = job.jobExternalId;
+        if (/^(greenhouse|lever|ashby):/.test(id) && (!currentSettings.includeExternalJobs || !safeCheckpoint(job.jobUrl))) {
+          return {type:'JOB_SKIPPED',reason:'التقديم الخارجي معطّل أو الرابط غير معتمد'};
+        }
         const arrived = await waitForNavigation(job.jobUrl, /^\d+$/.test(id) ? id : '');
         if (version !== processVersionRef.current) return terminatedJob(lastLoadedUrlRef.current);
+        if (arrived && /^(greenhouse|lever|ashby):/.test(id)) lastLoadedUrlRef.current=arrived;
         if (!arrived) {
           return {
             type: 'JOB_MANUAL_REQUIRED',
@@ -893,6 +974,12 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         return { type: 'JOB_SKIPPED', reason: 'تم إيقاف الدفعة' };
       }
 
+      if (/^(greenhouse|lever|ashby):/.test(job.jobExternalId)) {
+        if (!currentSettings.includeExternalJobs || !safeCheckpoint(job.jobUrl)) return {type:'JOB_SKIPPED',reason:'رابط خارجي غير مدعوم أو التقديم الخارجي معطّل'};
+        const current=lastLoadedUrlRef.current;
+        if(!current || new URL(current).origin!==new URL(job.jobUrl).origin) return {type:'JOB_FAILED',reason:'تغيّر نطاق نموذج الشركة'};
+        return runExternal(current,job.jobExternalId);
+      }
       const excludedKeywords = parseExcludedKeywords(
         currentSettings.excludedKeywordsText
       );
@@ -904,6 +991,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         includeExternalJobs: currentSettings.includeExternalJobs,
         excludedKeywords,
         smartFilter: currentSettings.smartFilter,
+        city:currentSettings.city,
         knownTitle: job.title,
         knownCompany: job.company,
       });
@@ -963,16 +1051,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
           };
         }
 
-        const extRunId = `ext_${Date.now()}`;
-        const extScript = buildAutoFillExternalCareerScript({
-          runId: extRunId,
-          dryRun: currentSettings.dryRunMode,
-          aiFormAgentEnabled: currentSettings.aiFormAgentEnabled,
-          knownTitle: job.title,
-          knownCompany: job.company,
-          resolvedJobId: outcome.resolvedJobId || job.jobExternalId,
-        });
-        return runInjectedScript(extScript, 45000, extRunId, landedUrl);
+        return runExternal(landedUrl,outcome.resolvedJobId || job.jobExternalId);
       }
 
       return outcome;
@@ -1026,19 +1105,50 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
 
       const seenJobs=new Set<string>();
       const titles=searchTitles(activeSettings.jobTitle);
-      for(const title of titles) {
+      const roles=new Set(recentRoles(activeSettings.dryRunMode).map(fingerprint).filter(Boolean));
+      const companies=new Set<string>();
+      const recent=recentAttempts(activeSettings.dryRunMode);
+      const exhausted=new Set<string>();
+      let duplicates=0, returnNeeded=false;
+      const batchDay=new Date().toDateString();
+      const pages=[0,25,50].flatMap(offset=>titles.map(title=>({title,offset})));
+      const direct=activeSettings.includeExternalJobs && activeSettings.boardUrls?.trim()
+        ? await discover(activeSettings,()=>abortFlagRef.current) : {jobs:[],errors:0};
+      if(direct.errors) metric('feedErrors',direct.errors);
+      if (activeSettings.watchBoards && activeSettings.includeExternalJobs && activeSettings.boardUrls?.trim()) {
+        pages.push({title:'تحديث مصادر الشركات',offset:-2});
+      }
+      if(direct.jobs.length) pages.unshift({title:'مواقع الشركات',offset:-1});
+      for(const {title,offset} of pages) {
+        if (offset>=0 && exhausted.has(title)) continue;
         if(abortFlagRef.current || batchAppliedOrDry>=remaining) break;
+        if(offset===-2) {
+          if(returnNeeded) { await leaveFailedJob(); returnNeeded=false; }
+          setCurrentJobTitle(null);
+          setStatusMessage('تحديث لوحات الشركات بعد ١٥ دقيقة. الإيقاف ينهي المتابعة.');
+          await waitRandomDelay(900);
+          if(abortFlagRef.current || new Date().toDateString()!==batchDay) break;
+          const update=await discover(activeSettings,()=>abortFlagRef.current);
+          if(update.errors) metric('feedErrors',update.errors);
+          if (abortFlagRef.current || new Date().toDateString()!==batchDay) break;
+          // Array iteration includes the appended poll; each poll waits before fetching.
+          if (!update.errors || update.jobs.length) pages.push({title,offset});
+          direct.jobs=update.jobs.filter(j=>!seenJobs.has(j.jobExternalId));
+          if(!direct.jobs.length) continue;
+        }
         setPhase('searching');
         setCurrentJobTitle(null);
-        setStatusMessage('البحث عن '+title+' • '+(titles.indexOf(title)+1)+' من '+titles.length);
+        setStatusMessage(offset<0?'ترتيب وظائف مواقع الشركات':'البحث عن '+title+' • صفحة '+(1+offset/25)+' • مكرر '+duplicates);
+        returnNeeded=false;
         const searchUrl = buildLinkedInEasyApplySearchUrl(
           title,
           activeSettings.city,
-          !activeSettings.includeExternalJobs
+          !activeSettings.includeExternalJobs, offset
         );
         // Search is read-only. Retry it once if iOS kills the process during navigation or extraction.
         let extractResult: ScriptBridgeMessage = terminatedJob('');
-        for (let attempt = 0; attempt < 2; attempt++) {
+        if (offset<0) extractResult={type:'JOBS_EXTRACTED',jobs:direct.jobs};
+        else for (let attempt = 0; attempt < 2; attempt++) {
           if (recoveryRef.current) await recoveryRef.current;
           if (abortFlagRef.current) return;
           const version = processVersionRef.current;
@@ -1071,10 +1181,18 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
           extractResult.type !== 'JOBS_EXTRACTED' ||
           extractResult.jobs.length === 0
         ) {
+          exhausted.add(title);
           debugLog('search','empty or failed',{title,reason:'reason' in extractResult?extractResult.reason:'empty'});
           continue;
         }
 
+        if (extractResult.ownProfile && !activeSettings.linkedinUrl && isTrustedLinkedInUrl(lastLoadedUrlRef.current)) {
+          const own=normalizeLinkedInProfileUrl(extractResult.ownProfile);
+          if (own && !own.endsWith('/me')) {
+            settingsRef.current={...activeSettings,linkedinUrl:own};
+            debugLog('profile','using own profile link for this batch');
+          }
+        }
         setStatusMessage(
           `تم رصد ${extractResult.jobs.length} وظيفة — جاري الفحص والتقديم...`
         );
@@ -1083,15 +1201,30 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
           activeSettings.excludedKeywordsText
         );
 
+        metric('found',extractResult.jobs.length);
+        extractResult.jobs.sort((a,b)=>rankJob(b,activeSettings)-rankJob(a,activeSettings));
+        const beforePage=seenJobs.size;
         for (let idx = 0; idx < extractResult.jobs.length; idx++) {
           const job = extractResult.jobs[idx];
           if (abortFlagRef.current) break;
           if (batchAppliedOrDry >= remaining) break;
 
-          const identity=job.jobUrl?.match(/(?:jobs\/view\/(?:[^/?#]*-)?|currentJobId=)(\d+)/)?.[1] || job.jobExternalId || job.jobUrl;
-          if(!identity || seenJobs.has(identity)) continue;
+          const identity=offset<0?job.jobExternalId:job.jobUrl?.match(/(?:jobs\/view\/(?:[^/?#]*-)?|currentJobId=)(\d+)/)?.[1] || job.jobExternalId || job.jobUrl;
+          if(!identity || seenJobs.has(identity)) { duplicates++; continue; }
           seenJobs.add(identity);
+          if(rankJob(job,activeSettings)<0) {metric('excluded');continue;}
+          const role=fingerprint(job), org=companyKey(job.company);
+          if ((role && roles.has(role)) || (org && companies.has(org))) {duplicates++;continue;}
+          const company = job.company && job.company !== 'شركة على لنكد إن' ? normalizeCompanyName(job.company) : '';
+          if (recent.jobs.has(identity) || recent.jobs.has(job.jobExternalId) ||
+              (company && recent.companies.has(company)) ||
+              (!activeSettings.dryRunMode && (retryBlocked('job:'+identity) || retryBlocked('job:'+job.jobExternalId) || retryBlocked('gate:'+job.jobExternalId)))) {
+            duplicates++;
+            continue;
+          }
           if (job.alreadyApplied) {
+            duplicates++;
+            if (company) recent.companies.add(company);
             continue;
           }
 
@@ -1100,6 +1233,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
             activeSettings.dryRunMode
           );
           if (alreadyRecorded) {
+            duplicates++;
             continue;
           }
 
@@ -1109,14 +1243,8 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
               30
             );
             if (companyInCooldown) {
-              batchSkipped += 1;
-              await upsertApplicationRecord({
-                ...job,
-                status: 'skipped',
-                reason: 'تم التقديم على نفس الشركة خلال آخر 30 يوماً',
-                isDryRun: false,
-              });
-              await refreshData();
+              duplicates++;
+              if (company) recent.companies.add(company);
               continue;
             }
           }
@@ -1146,16 +1274,27 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
             if (abortFlagRef.current) break;
           }
 
+          returnNeeded=false;
+          if (company) recent.companies.add(company);
+          if(org) companies.add(org);
+          if(role) roles.add(role);
+          metric(activeSettings.dryRunMode?'trials':'opened');
           recordJob: {
             const outcome = await processJobItem(job, activeSettings).catch(
               (err): ScriptBridgeMessage => ({ type: 'JOB_FAILED', reason: String(err) })
             );
             if (abortFlagRef.current && outcome.type !== 'JOB_APPLIED') break;
 
+            if (outcome.type==='JOB_APPLIED') metric('confirmed');
+            else if (checkpoint.current.submitted) metric('unknown');
+            if ('errorCode' in outcome && outcome.errorCode) {
+              const code=outcome.errorCode;
+              metric(/OTP|GATE/.test(code)?'otp':/RATE_LIMIT|SITE_BUSY|COOLDOWN/.test(code)?'busy':/TIMEOUT/.test(code)?'timeout':'other');
+            }
             const finalJobId =
               ('resolvedJobId' in outcome && outcome.resolvedJobId) ||
               job.jobExternalId;
-            const finalJobUrl =
+            const finalJobUrl = offset<0 ? job.jobUrl :
               ('externalUrl' in outcome && outcome.externalUrl) ||
               job.jobUrl ||
               (/^\d+$/.test(finalJobId)
@@ -1271,17 +1410,21 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
               jobUrl: finalJobUrl, status: failed ? 'failed' : 'skipped', reason,
               isDryRun: activeSettings.dryRunMode,
             });
-            await leaveFailedJob(outcome.type === 'JOB_FAILED' && outcome.errorCode === PROCESS_TERMINATED);
+            // The next direct navigation closes the sheet without a redundant trip to the jobs feed.
+            returnNeeded=!(outcome.type === 'JOB_FAILED' && outcome.errorCode === PROCESS_TERMINATED);
           }
 
           await refreshData();
         }
 
-      } // next search title
+        if (seenJobs.size===beforePage) exhausted.add(title);
+      }
+      metric('duplicates',duplicates);
+      if (returnNeeded && !abortFlagRef.current) await leaveFailedJob();
       if (!abortFlagRef.current) {
         setPhase('completed');
         const modeLabel = activeSettings.dryRunMode ? 'التجربة' : 'التقديم';
-        const summaryText = `اكتملت دفعة ${modeLabel}: ناجحة ${batchAppliedOrDry} · تخطّى ${batchSkipped} · فشل ${batchFailed}`;
+        const summaryText = `اكتملت دفعة ${modeLabel}: ناجحة ${batchAppliedOrDry} · تخطّى ${batchSkipped} · فشل ${batchFailed} · مكرر أو مؤجل ${duplicates}`;
         setStatusMessage(summaryText);
         await sendLocalNotification('ملخص دفعة سعي', summaryText);
       }
@@ -1341,6 +1484,16 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
         settingsRef.current = activeSettings;
         if (!activeSettings.dryRunMode) {
           const stats = await getTodaySummaryStats();
+          if (retryBlocked('gate:'+row.jobExternalId) && !retryBlocked('job:'+row.jobExternalId)) {
+            setPhase('completed');
+            setStatusMessage('سبق إرسال خطوة البريد لهذه الوظيفة. انتظر انتهاء مهلة التحقق.');
+            return;
+          }
+          if (retryBlocked('job:'+row.jobExternalId)) {
+            setPhase('completed');
+            setStatusMessage('سبق الضغط على الإرسال. تحقّق من سجل الموقع لتجنّب تكرار الطلب.');
+            return;
+          }
           if (stats.applied >= activeSettings.dailyLimit || await hasRecordedJobForMode(row.jobExternalId, false)) {
             setPhase('completed');
             setStatusMessage(stats.applied >= activeSettings.dailyLimit ? 'اكتمل حد اليوم' : 'سبق التقديم على الوظيفة.');

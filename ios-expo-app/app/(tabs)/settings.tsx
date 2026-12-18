@@ -1,3 +1,4 @@
+import {parseBoard} from '@/lib/discovery';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Alert,
@@ -87,6 +88,9 @@ export default function SettingsScreen() {
       }
       const titles=searchTitles(data.jobTitle);
       if(!titles.length) return Alert.alert('أدخل مسمى وظيفيًا صالحًا');
+      const urls=data.boardUrls.split(/[,،\s]+/).filter(Boolean);
+      if(urls.length>20 || urls.some(u=>!parseBoard(u))) return Alert.alert('راجع روابط الشركات','استخدم حتى 20 رابطًا عامًا من المنصات المدعومة.');
+      data.boardUrls=[...new Set(urls)].join('\n');
       const hosts=data.resumeHosts.toLowerCase().split(/[،,\s]+/).filter(Boolean);
       if(hosts.some(h=>!/^(?:[a-z0-9-]+\.)+[a-z]{2,}$/.test(h))) return Alert.alert('أدخل اسم الموقع فقط','مثال jobs.lever.co بدون https أو مسار الصفحة');
       data={...data,jobTitle:titles.join('، '),resumeHosts:[...new Set(hosts)].join(', ')};
@@ -181,6 +185,26 @@ export default function SettingsScreen() {
         <Text style={styles.label}>فحص المتطلبات قبل فتح النموذج</Text>
         <Controller control={control} name="smartFilter" render={({field:{value,onChange}})=><Switch value={value} onValueChange={onChange}/>}/>
         <Text style={styles.switchDescription}>يستبعد المسميات القيادية وشروط الماجستير والخبرة الأعلى من المحفوظة. عند تفعيل الوكيل قد تُرسل أول ٥٠٠ حرف من الوصف إلى Groq لتفسير المتطلبات.</Text>
+      </View>
+      <View style={styles.card}>
+        <Text style={styles.sectionTitle}>مصادر الوظائف وأولوية الشركات</Text>
+        <Text style={styles.switchDescription}>عند تفعيل التقديم الخارجي يبحث سعي أولاً في لوحات الشركات المضافة عن مسمياتك في مدينتك. اتركها فارغة للاكتفاء ببحث لنكد إن. إضافة رابط لا تمنح إذن رفع السيرة.</Text>
+        <Text style={styles.label}>روابط الشركات · حتى ٢٠ رابطاً</Text>
+        <Text style={styles.switchDescription}>رابط واحد في كل سطر من Greenhouse أو Lever أو Ashby. استبدل company بمعرّف الشركة الفعلي.</Text>
+        <Controller control={control} name="boardUrls" render={({field:{value,onChange}})=>
+          <TextInput style={[styles.input,{minHeight:112}]} value={value} onChangeText={onChange}
+           autoCapitalize="none" autoCorrect={false} multiline textAlign="left"
+           placeholder={'https://jobs.lever.co/company\nhttps://jobs.ashbyhq.com/company\nhttps://job-boards.greenhouse.io/company'}/>}/>
+        <Text style={styles.label}>متابعة لوحات الشركات كل ١٥ دقيقة</Text>
+        <Text style={styles.switchDescription}>يبقى التطبيق مفتوحاً ويتابع حتى اكتمال الحد أو نهاية اليوم أو الإيقاف. تتوقف المتابعة إذا تعذر جلب النتائج ولم تتوفر وظائف. قد يزيد استهلاك البطارية.</Text>
+        <Controller control={control} name="watchBoards" render={({field:{value,onChange}})=><Switch value={value} onValueChange={onChange}/>}/>
+        <Text style={styles.label}>شركات لها أولوية</Text>
+        <Controller control={control} name="targetCompanies" render={({field:{value,onChange}})=>
+          <TextInput style={styles.input} value={value} onChangeText={onChange} multiline placeholder="أسماء مفصولة بفواصل" textAlign="right"/>}/>
+        <Text style={styles.label}>شركات مستبعدة</Text>
+        <Controller control={control} name="blockedCompanies" render={({field:{value,onChange}})=>
+          <TextInput style={styles.input} value={value} onChangeText={onChange} multiline placeholder="لن تُفتح وظائفها في الدفعة" textAlign="right"/>}/>
+        <Text style={styles.switchDescription}>للبحث المباشر استخدم معرّف الشركة الموجود في رابط اللوحة. لنتائج لنكد إن استخدم الاسم الظاهر في الإعلان. الاستبعاد له الأولوية.</Text>
       </View>
       {/* Search Criteria */}
       <View style={styles.card}>

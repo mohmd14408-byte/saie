@@ -459,7 +459,15 @@ export default function LinkedInScreen() {
               type: 'JOB_FAILED', errorCode: 'WEBVIEW_' + code, reason: description
             }));
           }}
-          onHttpError={(e) => debugLog('webview.http', String(e.nativeEvent.statusCode))}
+          onHttpError={(e) => {
+            const {statusCode,url}=e.nativeEvent;
+            debugLog('webview.http',String(statusCode));
+            if (isRunning && url && url===currentUrlRef.current && !isTrustedLinkedInUrl(url) &&
+              [429,502,503,504].includes(statusCode)) {
+              handleWebViewMessage(JSON.stringify({type:'JOB_FAILED',errorCode:statusCode===429?'RATE_LIMIT':'SITE_BUSY',
+                reason:'موقع الشركة غير متاح مؤقتاً · HTTP '+statusCode,minutes:statusCode===429?30:15}),url);
+            }
+          }}
           onContentProcessDidTerminate={() => {
             handleContentProcessTerminated();
             // A new native view works even when the old content process cannot execute JS.
