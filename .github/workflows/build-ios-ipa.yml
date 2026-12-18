@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - main
+      - master
 
 jobs:
   build-ios-ipa:
@@ -93,12 +94,26 @@ jobs:
           mkdir -p Payload
           cp -R "$APP_PATH" Payload/
           zip -r -y sai.ipa Payload
+          ls -lh sai.ipa
 
-      - name: Publish sai.ipa to GitHub Releases (no artifact quota limit)
+      - name: Publish sai.ipa to GitHub Releases
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="ios-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          gh release create "$TAG" sai.ipa --target "$GITHUB_SHA" \
+          gh release create "$TAG" sai.ipa \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --latest \
             --title "سعي iOS — بناء #${GITHUB_RUN_NUMBER}" \
             --notes "ملف sai.ipa غير الموقّع جاهز للتحميل مباشرة من صفحة Releases."
+
+      - name: Upload sai.ipa to GitHub Actions Artifacts
+        uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: sai-ipa
+          path: ios-expo-app/sai.ipa
+          retention-days: 7
+          if-no-files-found: error
